@@ -45,9 +45,9 @@ TRIVY_LICENSE_SHA256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dc
 TRIVY_ARCHIVES = ("Linux-64bit.tar.gz", "Linux-ARM64.tar.gz", "macOS-64bit.tar.gz",
                   "macOS-ARM64.tar.gz", "windows-64bit.zip")  # trivy_tool._asset_name
 # Instruction and config files by first-party and well-known vendors. Only read,
-# to count matches; nothing from them is kept.
-HARMLESS = ("anthropics/skills", "anthropics/claude-plugins-official",
-            "cloudflare/skills", "vercel-labs/agent-skills")
+# to count matches; the report quotes a few words of a match. Both repositories
+# have an Apache-2.0 LICENSE at the root. Do not add one without a LICENSE file.
+HARMLESS = ("anthropics/claude-plugins-official", "cloudflare/skills")
 HARMLESS_FILES = {".md", ".json", ".yaml", ".yml", ".toml"}
 NOISY_SHARE = 0.01  # the share of files at which NOISY_PATTERNS were looked into
 LISTED = 60  # entries per list in the report; GitHub limits its length
