@@ -1,0 +1,114 @@
+name: Update dependencies
+
+# Looks for new Trivy and Agent Threat Rules releases every week and opens a
+# pull request. Nothing is merged or released by itself: a person does both.
+#
+# Creating the pull request needs Settings > Actions > General >
+# "Allow GitHub Actions to create and approve pull requests".
+
+on:
+  schedule:
+    - cron: "23 4 * * 3"
+  workflow_dispatch:
+  # A change to the updater is tried out in full, but proposes nothing.
+  pull_request:
+    paths: [scripts/update_deps.py, .github/workflows/update-deps.yml]
+
+permissions: {}
+
+concurrency:
+  group: update-deps-${{ github.ref }}
+
+jobs:
+  # Runs code from outside (PyYAML, the new Trivy), so it can only read.
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      branch: ${{ steps.update.outputs.branch }}
+      title: ${{ steps.update.outputs.title }}
+      stuck: ${{ steps.update.outputs.stuck }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install 'PyYAML>=6,<7' pytest
+      - id: update
+        env:
+          GH_TOKEN: ${{ github.token }}  # only for the API's higher rate limit
+        run: |
+          mkdir proposal
+          code=0
+          python scripts/update_deps.py --report proposal/pr.md || code=$?
+          cat proposal/pr.md >> "$GITHUB_STEP_SUMMARY"
+          [ "$code" = 0 ] || exit "$code"
+          git diff --binary > proposal/change.patch
+      # Uploaded before the new Trivy runs, so that it cannot alter the proposal.
+      - uses: actions/upload-artifact@v7
+        if: steps.update.outputs.branch
+        with:
+          name: proposal
+          path: proposal/
+      - run: python -m pytest tests/ -q
+      - name: Try the pinned Trivy
+        run: python scripts/update_deps.py --smoke
+
+  # May write, and runs nothing from outside.
+  propose:
+    needs: prepare
+    if: github.ref == 'refs/heads/main' && needs.prepare.outputs.branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write  # to start CI, which a pull request by this token does not
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: ${{ needs.prepare.outputs.branch }}
+      TITLE: ${{ needs.prepare.outputs.title }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: proposal
+          path: ${{ runner.temp }}/proposal
+      - name: Open the pull request
+        run: |
+          # Also a closed one: closing it is how a person says no to a release.
+          if [ -n "$(gh pr list --head "$BRANCH" --state all --json number --jq '.[].number')" ]; then
+            echo "Already proposed: $BRANCH"
+            exit 0
+          fi
+          git switch -c "$BRANCH"
+          git apply --index "$RUNNER_TEMP/proposal/change.patch"
+          if git diff --cached --name-only | grep -vxE 'README\.md|CHANGELOG\.md|server/(trivy_tool\.py|atr_rules\.(json|LICENSE))|scripts/build_atr_rules\.py'; then
+            echo "::error::The update changed files it should not touch"
+            exit 1
+          fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qm "$TITLE"
+          git push --force origin "$BRANCH"  # no pull request has it, so nobody's work is on it
+          body="$RUNNER_TEMP/body.md"
+          {
+            cat "$RUNNER_TEMP/proposal/pr.md"
+            echo
+            echo "All tests pass with these versions, and Trivy found a planted secret and CVE."
+            echo
+            gh pr list --state open --json number,headRefName \
+              --jq '.[] | select(.headRefName | startswith("deps/")) | "Replaces #\(.number), which can be closed."'
+            echo "Merging does not reach users; a release does (see *Contributing* in the README)."
+            echo "Close this pull request to skip these versions."
+          } > "$body"
+          gh pr create --head "$BRANCH" --title "$TITLE" --body-file "$body" ||
+            { echo "::error::Turn on Settings > Actions > General > Allow GitHub Actions to create and approve pull requests, then run this again"; exit 1; }
+          gh workflow run ci.yml --ref "$BRANCH"
+      - name: Part of the update needs a person
+        if: ${{ !cancelled() && needs.prepare.outputs.stuck == 'true' }}
+        run: |
+          grep -A2 ': not updated' "$RUNNER_TEMP/proposal/pr.md"
+          exit 1
