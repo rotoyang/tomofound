@@ -288,20 +288,6 @@ def _is_python(f, data: bytes) -> bool:
         data.startswith(b"#!") and b"python" in data.split(b"\n", 1)[0])
 
 
-_ASSIGNMENT = re.compile(r"\s*(?:#.*|(?:export\s+)?[\w./:@-]+\s*[=:].*)?")
-
-
-def _only_values(text: str) -> bool:
-    """Is a credential file just that? A script can be called setup.env too."""
-    if text.lstrip()[:1] in ("{", "["):
-        try:
-            json.loads(text)
-            return True
-        except (ValueError, RecursionError):
-            return False
-    return "$(" not in text and "`" not in text and all(map(_ASSIGNMENT.fullmatch, text.splitlines()))
-
-
 def _strings(value, out: dict) -> dict:
     """Every string in parsed JSON, in order; objects come as lists of pairs."""
     if isinstance(value, str):
@@ -383,9 +369,12 @@ def scan(target: str, progress=lambda message: None) -> dict:
             sha = shas[f.path] = intake.content_id(data)
             if not is_private:
                 copies.setdefault(sha, []).append(f.path)
-            if sha == own_rules or (f.kind == "credential" and _only_values(text)):
+            if sha == own_rules:
                 continue
-            for kind in ("text", "python") if _is_python(f, data) else ("text",):
+            kinds = ("text", "python") if _is_python(f, data) else ("text",)
+            if f.kind == "credential":
+                text, kinds = intake.without_values(text), ("values",)
+            for kind in kinds:
                 key = f"{kind}:{sha}"
                 if key in owner:
                     continue

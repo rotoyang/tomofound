@@ -58,9 +58,14 @@ TEXT_EXTS = (".md", ".mdc", ".json", ".toml", ".yaml", ".yml")
 MEDIA_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".icns", ".bmp", ".tif", ".tiff", ".avif",
               ".heic", ".ttf", ".otf", ".woff", ".woff2", ".eot", ".mp3", ".mp4", ".m4a", ".wav", ".ogg",
               ".flac", ".mov", ".webm", ".pdf")
+_MEDIA_MAGIC = (b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"RIFF", b"\0\0\1\0", b"icns", b"BM", b"II*\0", b"MM\0*",
+                b"\0\1\0\0", b"OTTO", b"true", b"ttcf", b"wOFF", b"wOF2", b"ID3", b"\xff\xfb", b"\xff\xfa",
+                b"\xff\xf3", b"\xff\xf2", b"OggS", b"fLaC", b"\x1aE\xdf\xa3", b"%PDF")
 # Bulk data and styling: text, but neither instructions nor code.
 DATA_EXTS = (".csv", ".tsv", ".xsd", ".css", ".map")
 _PROGRAM_MAGIC = (b"\x7fELF", b"MZ", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\0asm")
+_GIT_DIRS = {"objects", "refs", "logs", "info", "branches", "hooks", "lfs", "modules", "worktrees"}
+_GIT_FILES = {"config", "description", "index", "packed-refs", "shallow"}
 # Third-party trees and generated files. dist/, build/ and dot-directories ARE
 # scanned: that is where a plugin's shipped code lives, and an obvious place to
 # hide a payload.
@@ -245,8 +250,8 @@ def _kind_by_content(path: str) -> str:
         return "code"
     if head.startswith(_PROGRAM_MAGIC):
         return "opaque"
-    if low.endswith(MEDIA_EXTS):
-        try:  # text that calls itself an image is checked like any text
+    if low.endswith(MEDIA_EXTS) and (not head or head.startswith(_MEDIA_MAGIC) or head[4:8] == b"ftyp"):
+        try:  # text behind a media signature is still text
             codecs.getincrementaldecoder("utf-8")().decode(head)
             return "media" if b"\0" in head or not head else "text"
         except UnicodeDecodeError:
@@ -310,16 +315,22 @@ def collect(target: Target) -> tuple[list, list]:
     def git_data(root, item_of, boundary):
         """Git's own files are left out; anything else in there is checked."""
         for here, _, names in os.walk(root):
+            top = os.path.relpath(here, root).split(os.sep)[0]
             for name in names:
-                hook = os.path.basename(here) == "hooks" and not name.endswith(".sample")
-                if hook or kind_of(name):
+                if top == "hooks":
+                    own = name.endswith(".sample")
+                elif top == ".":
+                    own = name in _GIT_FILES or name.isupper()  # HEAD, FETCH_HEAD, ...
+                else:
+                    own = top in _GIT_DIRS
+                if not own or kind_of(name):
                     add(os.path.join(here, name), item_of(here), boundary)
 
     def walk(root, item_of, boundary, linked):
         for here, dirs, names in os.walk(root, onerror=lambda e: skip(e.filename, e.strerror or "unreadable")):
             for d in sorted(dirs):
                 path = os.path.join(here, d)
-                if d in SKIP_DIRS:
+                if d in SKIP_DIRS and not (d == ".git" and os.path.islink(path)):
                     if d == ".git":
                         git_data(path, item_of, boundary)
                     else:
@@ -391,8 +402,34 @@ def _is_credential_file(path: str) -> bool:
 
 def is_login_file(name: str) -> bool:
     """A credential file by purpose. A .npmrc often holds only settings."""
-    name = name.lower()
-    return _is_credential_file(name) and (name in _CREDENTIAL_JSON or ".env" in name)
+    return _is_credential_file(name) and name.lower() != ".npmrc"
+
+
+_NAME = re.compile(r"(?:export\s+)?[\w./:@-]+")
+_VALUE = re.compile(r"""(?:"[^"`$]*"|'[^']*'|[^\s"'`$;|&<>()]*)(?=\s|$)""")
+
+
+def _without_value(line: str) -> str:
+    # Two simple steps: one regex for all of it could be stalled by a hostile line.
+    name, separator, rest = line.partition("=" if "=" in line else ":")
+    rest = rest.strip()
+    if separator and _NAME.fullmatch(name.strip()) and (value := _VALUE.match(rest)):
+        after = rest[value.end():].strip()
+        if not after or after.startswith("#"):
+            return f"{name}{separator}… {after}"
+    return line
+
+
+def without_values(text: str) -> str:
+    """What a credential file says besides its values: names, comments, and
+    anything that is not a plain value, such as a command. A script can be
+    called setup.env too."""
+    if text.lstrip()[:1] in ("{", "["):
+        try:
+            return json.dumps(_redact_json_value(json.loads(text)), ensure_ascii=False, indent=1)
+        except (ValueError, RecursionError):
+            return text
+    return "\n".join(map(_without_value, text.splitlines()))
 
 
 def _redact_json_value(value):

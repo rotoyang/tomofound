@@ -175,9 +175,12 @@ def test_twenty_harmless_matches_do_not_cover_the_next(put, fake_trivy):
 def test_a_script_named_like_a_credential_or_lock_file_is_checked(put, fake_trivy):
     put("p/setup.env", ATTACK)
     put("p/yarn.lock", ATTACK + "x")
-    put("p/.env", "# settings\nexport KEY=" + "abc" * 9 + "\n")
+    put("p/b.env", "A=1; " + ATTACK)
+    put("p/c.env", "A=1\n# " + ATTACK)
+    put("p/.env", "# settings\nexport KEY=" + "abc" * 9 + "\nTOKEN='ghp_" + "a1B2" * 9 + "'\n")
+    put("p/auth.json", json.dumps({"token": "ghp_" + "a1B2" * 9}))
     found = scanner.scan("~/p")["findings"]
-    assert {os.path.basename(f["file"]) for f in found} == {"setup.env", "yarn.lock"}
+    assert {os.path.basename(f["file"]) for f in found} == {"setup.env", "yarn.lock", "b.env", "c.env"}
     assert not any(f["snippet"] for f in found if f["file"].endswith(".env"))
 
 
@@ -367,6 +370,8 @@ def test_a_copy_among_the_examples_does_not_weaken_a_real_secret(put, fake_trivy
 def test_a_settings_only_npmrc_is_not_a_leak(put, fake_trivy):
     put(".claude/skills/a/.npmrc", "engine-strict=true\n", mode=0o644)
     assert scanner.scan("claude")["findings"] == []
+    put(".claude/skills/a/.netrc", "machine x", mode=0o644)
+    assert [f["rule"] for f in scanner.scan("claude")["findings"]] == ["file-permissions"]
 
 
 def test_another_release_of_our_rules_is_compared_not_flooded(put, fake_trivy):
