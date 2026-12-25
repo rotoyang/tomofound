@@ -1,0 +1,30 @@
+name: Release assets
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write  # to attach the file to the release
+
+jobs:
+  mcpb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: The tag must match the version in the code
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python scripts/release.py --check
+          test "$TAG" = "v$(python -c 'import json; print(json.load(open(".claude-plugin/plugin.json"))["version"])')"
+      - name: Build and attach the Claude Desktop extension
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/build_mcpb.py
+          gh release upload "$TAG" dist/tomofound.mcpb --clobber

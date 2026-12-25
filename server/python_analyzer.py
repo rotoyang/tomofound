@@ -126,10 +126,14 @@ def _analyze_file(path: str) -> dict:
     except Exception as e:
         return {"skipped": f"read error: {e}"}
     try:
-        tree = ast.parse(source, filename=path)
+        return {"findings": analyze_source(source, path)}
     except SyntaxError as e:
         return {"skipped": f"syntax error at line {e.lineno}"}
 
+
+def analyze_source(source: str, path: str = "") -> list:
+    """Findings for one Python source text. Raises SyntaxError if unparseable."""
+    tree = ast.parse(source, filename=path or "<source>")
     lines = source.splitlines()
     findings: list = []
 
@@ -143,7 +147,7 @@ def _analyze_file(path: str) -> dict:
             taint.run()
             findings.extend(taint.findings)
 
-    return {"findings": findings}
+    return findings
 
 
 def _snippet(lines: list, lineno: int) -> str:

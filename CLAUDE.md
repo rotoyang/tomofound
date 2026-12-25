@@ -4,12 +4,13 @@
 
 tomofound is a security tool whose users run it with elevated trust. Its own external dependencies and outbound network surface are documented in the **Supply chain** section of `README.md`. **Whenever a change introduces, removes, or updates any of the following, the README tables MUST be updated in the same PR:**
 
-- The `_MCP_PIN` constant in `server/trivy_server.py` (or any new `pip install` the bootstrap performs).
+- `_TRIVY_PIN` in `server/trivy_tool.py` or `ATR_PIN` in `scripts/build_atr_rules.py`.
 - A new external binary fetched at install or first-run time (currently only Trivy).
-- A new outbound URL pattern called from server code (`urllib.request.urlopen`, `subprocess.run(["git", ...])`, the `_SSRF_SAFE_OPENER`, etc.).
-- A new file the installer writes outside `~/.tomofound/`.
-- A new bundled repo asset that ships to user machines (`server/`, `skills/`, `integrations/`, `setup.sh`).
-- A new Python module under `server/` that `trivy_server.py` imports at runtime. **The `SERVER_FILES` list inside `setup.sh` MUST be updated in the same PR** — otherwise real users running `curl … setup.sh | bash` get a broken install (the import succeeds at dev time on a full git tree, but `setup.sh` only fetches the files it explicitly lists). Smoke-test by re-running `bash setup.sh` against a clean `~/.tomofound/`.
+- A new outbound URL pattern called from server code (`urllib.request.urlopen`, `subprocess.run(["git", ...])`, the `_SSRF_SAFE_OPENER`, etc.). Also update `network.hosts` in `.claude-plugin/plugin.json`.
+- A new file the installer or server writes outside `~/.tomofound/`.
+- A new bundled repo asset that ships to user machines (`server/`, `skills/`, `setup.sh`, the plugin directories). `setup.sh` copies `server/` and `skills/` whole, so there is no file list to maintain; `scripts/build_mcpb.py` has one (`CONTENTS`), checked by `tests/test_plugin_packaging.py`.
+
+**The server runs on the Python standard library alone, from Python 3.9.** That is what makes the install one step and removes ~25 unpinned transitive packages. Do not add a `pip install`; if a dependency looks unavoidable, that is a decision for the maintainer, not part of another change.
 
 If you can't update the README tables in the same change (for example because the new dependency isn't decided yet), open the PR as a draft and list the missing entries in the PR description.
 
@@ -19,73 +20,46 @@ Before opening a PR that adds a new runtime dependency, external binary, fetched
 
 1. Locate the upstream LICENSE file at the exact commit / tag / version being pinned. Record the SPDX identifier and the URL to the LICENSE file.
 2. Confirm the license actually covers the artifact we are consuming — some projects split engine code and rule data under different licenses; the license that matters is the one on what we read.
-3. Confirm our usage model is compatible. For v1, tomofound fetches and matches but does not redistribute upstream catalogs (downloads happen on the user's machine, on the user's behalf, under upstream's own terms). Adding a vendored snapshot to the repo is redistribution and requires a permissive license + LICENSE retention.
+3. Confirm our usage model is compatible. A snapshot in the repo is redistribution and requires a permissive license + LICENSE retention. The ATR rules are shipped this way: MIT, converted to `server/atr_rules.json`, licence kept in `server/atr_rules.LICENSE`. `scripts/build_atr_rules.py` refuses to build when the upstream LICENSE differs from the reviewed one; read the new text before changing `LICENSE_SHA256`.
 4. Record the result in the README **Supply chain > Runtime dependencies** table (with a License column linking to the upstream LICENSE) AND in the README **Supply chain > Attribution** section.
 5. Reject GPL / AGPL / "no LICENSE file" / share-alike data licenses for v1 unless you can document why an exception is required and how it doesn't expose tomofound's own license (MIT) to virality.
 
 `docs/catalog-architecture.md` contains the full protocol (local design notes, gitignored). The Supply chain table in `README.md` is the user-facing artifact that must be kept current.
 
+## Checks must earn their place
+
+A check that fires on ordinary files trains users to ignore the report. Before adding a rule or analysis, run it on real, harmless extensions and record the hit rate; drop ATR patterns that match documentation through `NOISY_PATTERNS` with the measurement. Pattern matches are leads for review and must not raise the score by themselves (`report.counts_now`).
+
+The matcher must return exactly what running every regex would. Changes to `required()`, `starts()` or `Catalog` need the soundness test in `tests/test_atr_catalog.py` and a rebuild, which compares both on all upstream samples.
+
 ## Tests track behaviour, not paths
 
-Tests for `server/trivy_server.py` and `server/python_analyzer.py` live under `tests/`. New MCP tools or analyzer rules need matching test coverage in the same PR; refactors that don't change behaviour shouldn't need new tests but must keep the full suite passing (`python -m pytest tests/`).
+Tests live under `tests/` and need only `pytest`. New MCP tools, checks or analyzer rules need matching coverage in the same PR; refactors that don't change behaviour shouldn't need new tests but must keep the full suite passing (`python -m pytest tests/`). `tests/conftest.py` gives every test its own HOME and no network.
 
 ## Releases pin the installer, and the order matters
 
-`setup.sh` fetches the server and skill from `TOMOFOUND_REF`, which defaults to a
-release tag rather than `main`. That is deliberate: tomofound pins Trivy, the ATR
-catalog and the mcp SDK, and serving its own source off a moving branch while
-making that argument about everyone else's does not hold up. A commit merged to
-`main` must not reach `curl | bash` installs until a release says so.
+`setup.sh`, the Claude Code marketplace entry and the Codex plugin (through the same marketplace) all serve a release tag, never `main`. tomofound pins everything it depends on, and serving its own source off a moving branch while making that argument about everyone else's does not hold up. A commit merged to `main` must not reach users until a release says so.
 
-The Claude Code plugin follows the same rule. `.claude-plugin/marketplace.json`
-points its plugin `source` at the `TOMOFOUND_REF` tag (never `main`, never a
-relative path), so `/plugin install` also serves nothing until a release says so.
-Three values name the release and must always agree; `tests/test_plugin_packaging.py`
-fails when they do not:
+The version is written in four places, which `tests/test_plugin_packaging.py` keeps equal. `scripts/release.py` sets them all:
 
 | File | Field | Form |
 |---|---|---|
 | `setup.sh` | `TOMOFOUND_REF` default | `v0.6.0` |
 | `.claude-plugin/plugin.json` | `version` | `0.6.0` (no `v`) |
 | `.claude-plugin/marketplace.json` | `plugins[0].source.ref` | `v0.6.0` |
+| `.codex-plugin/plugin.json` | `version` | `0.6.0` (no `v`) |
 
 Cutting a release, in this order:
 
-1. In the release PR, bump **all three** together: `TOMOFOUND_REF` in `setup.sh`,
-   `version` in `.claude-plugin/plugin.json`, and `plugins[0].source.ref` in
-   `.claude-plugin/marketplace.json` to the version being cut.
+1. `python scripts/release.py X.Y.Z` and date the CHANGELOG section, in the release PR.
 2. Merge it.
-3. Tag **that** commit and publish.
+3. Publish a GitHub release `vX.Y.Z` on **that** commit. `.github/workflows/release.yml` checks that the tag matches the versions and attaches `tomofound.mcpb`.
 
-Reversing 2 and 3 leaves `main` pointing at a tag that does not exist yet, and
-the documented installer fails for everyone who runs it in that window (for the
-plugin, `/plugin install` fails to clone the missing tag). The
-failure is loud and explains itself — it does not silently fall back to `main`,
-because that would reintroduce exactly the exposure the pin removes — but it is
-still a broken install command on the front page of the README.
+Reversing 2 and 3 leaves `main` pointing at a tag that does not exist yet, and every documented install fails in that window. The failure is loud; it does not fall back to `main`, because that would reintroduce exactly the exposure the pin removes.
 
-Before publishing, confirm the pinned URLs actually resolve. A tag that exists in
-git is not the same as one `raw.githubusercontent.com` will serve:
+After publishing, confirm that a real install works:
 
 ```bash
-for f in server/trivy_server.py server/python_analyzer.py server/atr_catalog.py \
-         skills/security-scan/SKILL.md \
-         integrations/codex/skills/security-scan/SKILL.md \
-         integrations/gemini/skills/security-scan/SKILL.md; do
-  curl -sS -o /dev/null -w "%{http_code}  $f\n" \
-    "https://raw.githubusercontent.com/rotoyang/tomofound/<tag>/$f"
-done
+curl -fsSL -o /dev/null -w "%{http_code}\n" https://github.com/rotoyang/tomofound/archive/vX.Y.Z.tar.gz
+claude plugin install tomofound --marketplace rotoyang/tomofound
 ```
-
-All six must return 200. `setup.ps1` carries its own `$BaseUrl` and needs the
-same bump whenever it is in play.
-
-The plugin files are fetched by `git clone` at the tag rather than through
-`raw.githubusercontent.com`, so also confirm the tag carries them:
-
-```bash
-git ls-tree -r --name-only <tag> | grep -E '^(\.claude-plugin/|\.mcp\.json$|hooks/hooks\.json$)'
-```
-
-It must list `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`,
-`.mcp.json` and `hooks/hooks.json`.

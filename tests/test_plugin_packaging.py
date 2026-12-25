@@ -1,11 +1,14 @@
-"""Guards the Claude Code plugin packaging: the three places a release version
-lives must agree, the marketplace must pin a tag, and the plugin's launch
-config must only reach the server through ${CLAUDE_PLUGIN_ROOT}.
+"""Guards the packaging for Claude Code, Codex and Claude Desktop: the places a
+release version lives must agree, the marketplace must pin a tag, and each
+launch config must reach the server the way that client supports.
 
-Everything here is static and offline. setup.sh is parsed, never executed."""
+Everything here is static and offline. setup.sh is parsed, never executed
+(tests/test_setup_sh.py runs it)."""
 
 import json
 import re
+import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -15,7 +18,9 @@ SETUP_SH = REPO_ROOT / "setup.sh"
 PLUGIN_JSON = REPO_ROOT / ".claude-plugin" / "plugin.json"
 MARKETPLACE_JSON = REPO_ROOT / ".claude-plugin" / "marketplace.json"
 MCP_JSON = REPO_ROOT / ".mcp.json"
-HOOKS_JSON = REPO_ROOT / "hooks" / "hooks.json"
+CODEX_PLUGIN_JSON = REPO_ROOT / ".codex-plugin" / "plugin.json"
+CODEX_MCP_JSON = REPO_ROOT / ".codex-plugin" / "mcp.json"
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 ROOT_VAR = "${CLAUDE_PLUGIN_ROOT}"
 SERVER_ARG = f"{ROOT_VAR}/server/trivy_server.py"
@@ -66,14 +71,17 @@ def check_versions(setup_ref, plugin_version, marketplace_ref):
 
 
 def check_marketplace_source(source):
-    """Raise ValueError unless source is a github object pinned to a release tag."""
+    """Raise ValueError unless source is this repository pinned to a release tag.
+
+    It must be the "url" form: Codex reads this same file and silently ignores
+    plugins with Claude Code's "github" form (checked with Codex 0.180)."""
     if not isinstance(source, dict):
         # ValueError on purpose: every rejection here is one error type to the caller.
         raise ValueError(f"source must be an object, not a relative path: {source!r}")  # noqa: TRY004
-    if source.get("source") != "github":
-        raise ValueError(f"source.source must be 'github': {source.get('source')!r}")
-    if source.get("repo") != "rotoyang/tomofound":
-        raise ValueError(f"unexpected repo: {source.get('repo')!r}")
+    if source.get("source") != "url":
+        raise ValueError(f"source.source must be 'url': {source.get('source')!r}")
+    if source.get("url") != "https://github.com/rotoyang/tomofound.git":
+        raise ValueError(f"unexpected url: {source.get('url')!r}")
     ref = source.get("ref")
     if not isinstance(ref, str) or not ref.strip():
         raise ValueError("source.ref is missing or empty")
@@ -166,11 +174,10 @@ def test_marketplace_shape_and_source():
     # plugin.json is the single place the version lives.
     assert "version" not in entry
     assert "$schema" not in entry
-    assert entry["source"]["source"] == "github"
     check_marketplace_source(entry["source"])
 
 
-GOOD_SOURCE = {"source": "github", "repo": "rotoyang/tomofound", "ref": "v0.5.0"}
+GOOD_SOURCE = {"source": "url", "url": "https://github.com/rotoyang/tomofound.git", "ref": "v0.5.0"}
 
 
 def test_check_marketplace_source_accepts_good_source():
@@ -190,8 +197,8 @@ def test_check_marketplace_source_accepts_good_source():
     {**GOOD_SOURCE, "ref": "./"},
     {**GOOD_SOURCE, "ref": "0.5.0"},
     {k: v for k, v in GOOD_SOURCE.items() if k != "ref"},
-    {**GOOD_SOURCE, "source": "url"},
-    {**GOOD_SOURCE, "repo": "someone-else/tomofound"},
+    {**GOOD_SOURCE, "source": "github"},
+    {**GOOD_SOURCE, "url": "https://github.com/someone-else/tomofound.git"},
 ])
 def test_check_marketplace_source_rejects_unpinned_or_relative(source):
     with pytest.raises(ValueError):
@@ -236,25 +243,15 @@ def test_plugin_network_hosts_are_bare_hostnames():
     check_network_hosts(load_json(PLUGIN_JSON)["network"]["hosts"])
 
 
-def test_plugin_network_hosts_cover_known_server_endpoints():
-    # Every host the server code (trivy_server.py, atr_catalog.py) and the README
-    # outbound table name. network.hosts is a disclosure list (Claude Code does not
-    # enforce it), so dropping one would make the disclosure incomplete.
-    hosts = set(load_json(PLUGIN_JSON)["network"]["hosts"])
-    assert {"github.com", "api.github.com", "raw.githubusercontent.com", "api.osv.dev", "pypi.org"} <= hosts
-
-
-def test_plugin_network_hosts_disclose_redirect_and_trivy_registry_hosts():
-    # Redirect destinations of the GitHub downloads (ATR tarball -> codeload,
-    # Trivy release -> release-assets) and the OCI registries Trivy itself pulls
-    # its vulnerability DB / Java DB / checks bundle from (trivy fs --help defaults).
-    hosts = set(load_json(PLUGIN_JSON)["network"]["hosts"])
-    assert {
-        "codeload.github.com",
-        "release-assets.githubusercontent.com",
-        "mirror.gcr.io",
-        "ghcr.io",
-    } <= hosts
+def test_plugin_network_hosts_match_what_the_code_contacts():
+    # A disclosure list (Claude Code does not enforce it): GitHub for clones and
+    # Trivy, its two redirect targets, and the registries Trivy pulls its CVE
+    # database from.
+    assert set(load_json(PLUGIN_JSON)["network"]["hosts"]) == {
+        "github.com", "codeload.github.com", "release-assets.githubusercontent.com",
+        "mirror.gcr.io", "ghcr.io"}
+    code = "".join(p.read_text(encoding="utf-8") for p in (REPO_ROOT / "server").glob("*.py"))
+    assert set(re.findall(r'f?"https://([a-z0-9.-]+)/', code)) <= {"github.com", "json.schemastore.org"}
 
 
 @pytest.mark.parametrize("hosts", [
@@ -292,35 +289,64 @@ def test_mcp_json_launches_server_through_plugin_root():
     assert server["args"] == [SERVER_ARG]
 
 
-def test_hooks_json_runs_ensure_tools_on_session_start():
-    doc = load_json(HOOKS_JSON)
-    groups = doc["hooks"]["SessionStart"]
-    assert groups
-    hooks = [h for group in groups for h in group["hooks"]]
-    assert len(hooks) == 1
-    hook = hooks[0]
-    assert hook["type"] == "command"
-    assert hook["async"] is True
-    # Seconds, not milliseconds; bool is an int subclass, so check the type too.
-    assert type(hook["timeout"]) is int and hook["timeout"] == 600
-    assert hook["command"] == f'python3 "{SERVER_ARG}" --ensure-tools'
+def test_codex_launches_the_server_relative_to_the_plugin():
+    # Codex does not expand ${CLAUDE_PLUGIN_ROOT}; it resolves a relative cwd
+    # against the installed plugin. Checked with a real Codex 0.180.
+    doc = load_json(CODEX_PLUGIN_JSON)
+    assert doc["mcpServers"] == "./.codex-plugin/mcp.json" and doc["skills"] == "./skills/"
+    server = load_json(CODEX_MCP_JSON)["mcpServers"]["tomofound"]
+    assert server["cwd"] == "." and server["tool_timeout_sec"] >= 300
+    assert "${" not in json.dumps(server)
+    assert (REPO_ROOT / server["args"][0]).is_file()
 
 
-@pytest.mark.parametrize("path", [MCP_JSON, HOOKS_JSON, PLUGIN_JSON], ids=lambda p: p.name)
+def test_every_version_agrees_and_release_script_knows_them_all():
+    import release
+    assert len(set(release.current().values())) == 1
+    assert release.current()[".codex-plugin/plugin.json"] == load_json(PLUGIN_JSON)["version"]
+
+
+def test_release_script_changes_only_the_version(tmp_path, monkeypatch):
+    import release
+    before = {}
+    for name in release.PLACES:
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        before[name] = (REPO_ROOT / name).read_text(encoding="utf-8")
+        (tmp_path / name).write_text(before[name], encoding="utf-8")
+    old = load_json(PLUGIN_JSON)["version"]
+    monkeypatch.setattr(release, "ROOT", tmp_path)
+    assert release.main("9.8.7") == 0
+    assert set(release.current().values()) == {"9.8.7"}
+    for name, text in before.items():
+        assert (tmp_path / name).read_text(encoding="utf-8").replace("9.8.7", old) == text
+
+
+def test_desktop_extension_contains_everything_the_server_needs(tmp_path, monkeypatch):
+    import build_mcpb
+    out = tmp_path / "repo"
+    out.mkdir()
+    for d in ("server", "skills", ".claude-plugin", "LICENSE"):
+        (out / d).symlink_to(REPO_ROOT / d)
+    monkeypatch.setattr(build_mcpb, "ROOT", out)
+    build_mcpb.main()
+    with zipfile.ZipFile(out / "dist" / "tomofound.mcpb") as zf:
+        inside = set(zf.namelist())
+        manifest = json.loads(zf.read("manifest.json"))
+    shipped = {f"server/{p.name}" for p in (REPO_ROOT / "server").iterdir() if p.is_file()}
+    assert shipped <= inside and "skills/security-scan/SKILL.md" in inside
+    assert manifest["server"]["entry_point"] in inside
+    assert {t["name"] for t in manifest["tools"]} == {"scan", "review", "read_file"}
+
+
+@pytest.mark.parametrize("path", [MCP_JSON, CODEX_MCP_JSON, PLUGIN_JSON], ids=lambda p: p.name)
 def test_launch_config_has_no_hardcoded_paths(path):
     assert hardcoded_path_violations(load_json(path)) == []
 
 
-@pytest.mark.parametrize("path", [MCP_JSON, HOOKS_JSON], ids=lambda p: p.name)
-def test_launch_config_uses_plugin_root(path):
-    assert any(ROOT_VAR in s for s in walk_strings(load_json(path)))
-
-
 def test_plugin_root_targets_exist():
-    for doc in (load_json(MCP_JSON), load_json(HOOKS_JSON)):
-        for s in walk_strings(doc):
-            for match in re.finditer(r'\$\{CLAUDE_PLUGIN_ROOT\}(/[^"\s]+)', s):
-                assert (REPO_ROOT / match.group(1).lstrip("/")).is_file(), match.group(0)
+    for s in walk_strings(load_json(MCP_JSON)):
+        for match in re.finditer(r'\$\{CLAUDE_PLUGIN_ROOT\}(/[^"\s]+)', s):
+            assert (REPO_ROOT / match.group(1).lstrip("/")).is_file(), match.group(0)
     assert (REPO_ROOT / "skills" / "security-scan" / "SKILL.md").is_file()
 
 
@@ -328,7 +354,7 @@ def test_plugin_root_targets_exist():
     "/Users/alice/tomofound/server/trivy_server.py",
     "/home/alice/tomofound/server/trivy_server.py",
     "python3 /opt/tomofound/server/trivy_server.py",
-    'python3 "/tmp/x/trivy_server.py" --ensure-tools',
+    'python3 "/tmp/x/trivy_server.py" scan',
     "~/.tomofound/server/trivy_server.py",
     "$HOME/.tomofound/server/trivy_server.py",
     "${HOME}/.tomofound/server/trivy_server.py",
@@ -342,5 +368,5 @@ def test_hardcoded_path_detector_catches_machine_paths(value):
 
 def test_hardcoded_path_detector_allows_plugin_root():
     assert hardcoded_path_violations(
-        {"command": f'python3 "{SERVER_ARG}" --ensure-tools', "args": [SERVER_ARG]}
+        {"command": f'python3 "{SERVER_ARG}" scan', "args": [SERVER_ARG]}
     ) == []
