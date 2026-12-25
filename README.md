@@ -37,7 +37,7 @@ Then start a new session. The plugin and the `.mcpb` are available from v0.6.0 o
 - Trivy, which does the CVE and stored-secret checks, downloads by itself in the background the first time the server starts (about 50 MB). Its CVE database follows with the first scan that includes dependencies, and takes about 1.9 GB of disk. A `trivy` already on your `PATH` is used instead. Set `TOMOFOUND_NO_DOWNLOADS=1` to prevent the download.
 - **ChatGPT on the web or phone** cannot start a program on your computer, so it cannot run tomofound. Use Codex on your computer instead.
 
-**Update:** `claude plugin update tomofound@tomofound`, `codex plugin marketplace upgrade tomofound`, the new `.mcpb`, or run `setup.sh` again. Rules and code always arrive together; there is nothing else to refresh.
+**Update:** `claude plugin marketplace update tomofound && claude plugin update tomofound@tomofound` (without the first command, Claude Code reports the version it has as the latest), `codex plugin marketplace upgrade tomofound`, the new `.mcpb`, or run `setup.sh` again. Rules and code always arrive together; there is nothing else to refresh.
 
 **Uninstall:** remove the plugin or extension in the client, or run `setup.sh` with `--uninstall` (`curl … | bash -s -- --uninstall`), which also deletes `~/.tomofound` with your saved reports.
 
