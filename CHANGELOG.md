@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.6.1] - 2026-12-25
 
 ### Protocol
 - Supports MCP 2026-07-28, in which every request stands on its own. Clients with earlier versions, back to 2024-11-05, work as before.

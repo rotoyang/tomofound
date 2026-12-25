@@ -1,6 +1,6 @@
 {
   "name": "tomofound",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Security scanner for AI tool plugins, skills, and connectors: secrets, backdoors, CVEs, prompt injection, and MCP tool poisoning, with a 0-100 risk score.",
   "author": {
     "name": "rotoyang"
