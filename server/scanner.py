@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import io
 import json
 import os
 import queue
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import tokenize
 from concurrent.futures import ThreadPoolExecutor
 
 import atr_catalog
@@ -26,7 +28,6 @@ CACHE_PATH = os.path.join(intake.DATA_ROOT, "cache.json")
 DECISIONS_PATH = os.path.join(intake.DATA_ROOT, "decisions.json")
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
-FILE_LIMIT = 8 * 1024 * 1024   # larger files are reported, not read
 PIECE = 512 * 1024             # characters per regex pass ...
 OVERLAP = 4 * 1024             # ... overlapping so nothing hides on a boundary
 FILE_TIMEOUT = 20              # seconds before a check on one piece is killed
@@ -59,7 +60,8 @@ def _load(path: str) -> dict:
 def _save(path: str, data: dict) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    # File names need not be valid Unicode; as an escape they survive in JSON.
+    with open(tmp, "w", encoding="utf-8", errors="backslashreplace") as f:
         json.dump(data, f, ensure_ascii=False)
     os.replace(tmp, path)
 
@@ -75,7 +77,8 @@ def _file_sha(path: str) -> str:
 
 def _engine_version() -> str:
     """Changes whenever a rule or a check does, which empties the cache."""
-    names = ("atr_rules.json", "atr_catalog.py", "python_analyzer.py", "scan_worker.py", "scanner.py")
+    names = ("atr_rules.json", "atr_catalog.py", "python_analyzer.py", "scan_worker.py", "scanner.py",
+             "trivy_tool.py", "intake.py")
     return _sha("".join(_file_sha(os.path.join(_HERE, n)) for n in names).encode())[:16]
 
 
@@ -87,9 +90,12 @@ class _Worker:
 
     def run(self, job: dict, timeout: float) -> dict:
         if self.proc is None or self.proc.poll() is not None:
-            self.proc = subprocess.Popen(
-                [sys.executable, "-I", "-S", os.path.join(_HERE, "scan_worker.py")],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            try:
+                self.proc = subprocess.Popen(
+                    [sys.executable, "-I", "-S", os.path.join(_HERE, "scan_worker.py")],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except OSError as e:
+                return {"error": f"the pattern checker could not start: {e.strerror or e}"}
         timed_out = threading.Event()
 
         def stop():
@@ -133,7 +139,10 @@ def run_patterns(jobs: list, progress) -> dict:
         for at in starts:
             piece = text if kind == "python" else text[at:at + PIECE]
             todo.put((key, kind, piece, text.count("\n", 0, at)))
-    results = {key: {"findings": []} for key in pieces_left}
+    # An error until every piece has been answered, so nothing that goes wrong
+    # can look like a clean file.
+    results = {key: {"findings": [], "error": "the pattern checks did not finish"} for key in pieces_left}
+    failed = set()
     total, done = todo.qsize(), 0
     deadline = time.monotonic() + SCAN_BUDGET
     lock = threading.Lock()
@@ -155,10 +164,15 @@ def run_patterns(jobs: list, progress) -> dict:
                     reply = worker.run({"kind": kind, "text": text}, min(FILE_TIMEOUT, left))
                 with lock:
                     done += 1
+                    pieces_left[key] -= 1
                     if "error" in reply:
                         results[key].update(reply)
+                        failed.add(key)
+                    elif not pieces_left[key] and key not in failed:
+                        del results[key]["error"]
                     for f in reply.get("findings", []):
                         f["line"] += first_line
+                        f["lines"] = [n + first_line for n in f.get("lines", [])]
                         results[key]["findings"].append(f)
                     if done % 100 == 0:
                         progress(f"pattern checks: {done}/{total}")
@@ -222,20 +236,26 @@ def _run_trivy(target, files, cache: dict, progress) -> tuple[list, list, str]:
 
     info = trivy_tool.status()
     roots = [r for r, _ in target.roots]
-    dependency_dirs = [f.path for f in files if f.kind in ("lock", "manifest")]
+    roots += [link for link in target.linked if link not in roots]
+    dependencies = [f.path for f in files if intake.is_dependency_file(f.name)]
     # The CVE database changes daily, so a cached answer is good for the day.
     stamp = json.dumps([info["version"], datetime.date.today().isoformat(), sorted(target.fingerprint.items())])
     key = "trivy:" + _sha(stamp.encode())
+    line = f"Trivy {info['version']} (" + (
+        "known CVEs, stored secrets)" if dependencies else "stored secrets; no dependency files to look up CVEs for)")
     if key in cache:
-        return cache[key], [], f"Trivy {info['version']} (known CVEs, stored secrets)"
+        return cache[key], [], line
+
+    def with_vulns(root):
+        return any(p == root or p.startswith(root + os.sep) for p in dependencies)
 
     def one(root):
-        return trivy_tool.run(exe, root, any(p.startswith(root) for p in dependency_dirs))
+        return trivy_tool.run(exe, root, with_vulns(root))
 
     findings, skipped = [], []
     # The first run may have to fetch the CVE database; let it finish before
     # others look for it.
-    roots.sort(key=lambda r: not any(p.startswith(r) for p in dependency_dirs))
+    roots.sort(key=lambda r: not with_vulns(r))
     with ThreadPoolExecutor(1) as first, ThreadPoolExecutor(4) as rest:
         jobs = [(r, first.submit(one, r)) for r in roots[:1]]
         for _, job in jobs:
@@ -248,39 +268,45 @@ def _run_trivy(target, files, cache: dict, progress) -> tuple[list, list, str]:
                 skipped.append({"target": root, "reason": str(e)})
     if not skipped:
         cache[key] = findings
-    return findings, skipped, f"Trivy {info['version']} (known CVEs, stored secrets)"
+    return findings, skipped, line
 
 
 # --- The scan -----------------------------------------------------------------
 
-_LONG_TOKEN = re.compile(r"[A-Za-z0-9_+=-]{24,}")
-
-
-def _mask(snippet: str) -> str:
-    """Pattern rules run on config files too; a matched key must not be echoed."""
-    return _LONG_TOKEN.sub(lambda m: f"{m[0][:4]}…({len(m[0])} chars)", snippet)
-
-
-def _decode(data: bytes) -> str:
-    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        return data.decode("utf-16", "replace")
-    return data.decode("utf-8", "replace")
-
-
-def _mcp_servers_only(text: str) -> str:
-    """The MCP server entries of a client's main config, without env values."""
+def _python_text(data: bytes) -> str:
+    """Decoded the way Python would: an encoding named in the first lines can
+    make harmless-looking bytes into code."""
     try:
-        config = json.loads(text)
-        servers = dict(config.get("mcpServers") or {})
-        for path, project in (config.get("projects") or {}).items():
-            for name, server in (project.get("mcpServers") or {}).items():
-                servers[f"{name} ({path})"] = server
-        for server in servers.values():
-            if isinstance(server.get("env"), dict):
-                server["env"] = dict.fromkeys(server["env"], "…")
-    except (ValueError, AttributeError, TypeError):
-        return ""
-    return json.dumps({"mcpServers": servers}, indent=1, ensure_ascii=False)
+        return data.decode(tokenize.detect_encoding(io.BytesIO(data).readline)[0], "replace")
+    except (SyntaxError, LookupError, ValueError):
+        return intake.decode(data)
+
+
+def _is_python(name: str, data: bytes) -> bool:
+    return name.lower().endswith((".py", ".pyw")) or (
+        data.startswith(b"#!") and b"python" in data.split(b"\n", 1)[0])
+
+
+def _strings(value, out: dict) -> dict:
+    """Every string in parsed JSON, in order; objects come as lists of pairs."""
+    if isinstance(value, str):
+        out[value] = None
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            _strings(v, out)
+    return out
+
+
+def _foreign_strings(text: str) -> str:
+    """Another release of tomofound's own rules file, for instance in Claude
+    Desktop while Claude Code has a newer one: what it says that ours does not."""
+    try:
+        with open(atr_catalog.RULES_PATH, encoding="utf-8") as f:
+            ours = _strings(json.load(f, object_pairs_hook=list), {})
+        theirs = _strings(json.loads(text, object_pairs_hook=list), {})
+    except (ValueError, RecursionError):
+        return text
+    return "\n".join(s for s in theirs if s not in ours).encode("utf-8", "replace").decode()
 
 
 def _is_key_file(path: str) -> bool:
@@ -311,10 +337,13 @@ def scan(target: str, progress=lambda message: None) -> dict:
         trivy_job = pool.submit(_run_trivy, t, files, trivy_cache, progress)
 
         own_rules = _file_sha(atr_catalog.RULES_PATH)
+        private = intake.private_configs()
         shas, copies, jobs, by_path = {}, {}, [], {f.path: f for f in files}
+        owner = {}                   # cache key -> the file its findings are reported for
+        servers = []                 # client configs that register MCP servers
         for f in files:
             try:
-                if os.path.getsize(f.path) > FILE_LIMIT:
+                if os.path.getsize(f.path) > intake.FILE_LIMIT:
                     skipped.append({"target": f.path, "reason": "larger than 8 MB, not pattern-checked"})
                     continue
                 with open(f.path, "rb") as fh:
@@ -322,19 +351,33 @@ def scan(target: str, progress=lambda message: None) -> dict:
             except OSError as e:
                 skipped.append({"target": f.path, "reason": e.strerror or "unreadable"})
                 continue
-            sha = shas[f.path] = _sha(data)
+            is_private = os.path.realpath(f.path) in private
+            text = intake.decode(data)
+            if is_private:
+                try:
+                    text = intake.mcp_servers_only(text)
+                except ValueError:
+                    skipped.append({"target": f.path, "reason": "not valid JSON; its MCP servers were not checked"})
+                    continue
+                data = text.encode()
+                if text:
+                    servers.append(f.path)
+            elif f.name == os.path.basename(atr_catalog.RULES_PATH) and _sha(data) != own_rules:
+                text = _foreign_strings(text)
+                data = text.encode()
+            sha = shas[f.path] = intake.content_id(data)
             copies.setdefault(sha, []).append(f.path)
-            if len(copies[sha]) > 1 or f.kind in ("credential", "lock") or sha == own_rules:
+            if f.kind in ("credential", "lock") or sha == own_rules:
                 continue
-            text = _decode(data)
-            if f.name in intake.MCP_ONLY:
-                text = _mcp_servers_only(text)
-            for kind in ("text", "python") if f.name.lower().endswith(".py") else ("text",):
+            for kind in ("text", "python") if _is_python(f.name, data) else ("text",):
                 key = f"{kind}:{sha}"
+                if key in owner:
+                    continue
+                owner[key] = f.path
                 if key in entries:
                     fresh[key] = entries[key]
                 else:
-                    jobs.append((key, kind, text))
+                    jobs.append((key, kind, _python_text(data) if kind == "python" else text))
         results = run_patterns(jobs, progress)
         progress("finishing the CVE and secret checks")
         trivy_findings, trivy_skipped, trivy_line = trivy_job.result()
@@ -342,21 +385,26 @@ def scan(target: str, progress=lambda message: None) -> dict:
     skipped += trivy_skipped
     raw = [(f["file"], f) for f in trivy_findings]
     for key, result in results.items():
-        path = copies[key.split(":", 1)[1]][0]
+        path = owner[key]
         if "error" not in result:
             fresh[key] = result["findings"]
-        elif not (key.startswith("python:") and result["error"].startswith("SyntaxError")):
-            skipped.append({"target": path, "reason": result["error"]})
-            raw += [(path, f) for f in result["findings"]]  # incomplete, so not cached
+            continue
+        reason = result["error"]
+        if key.startswith("python:") and reason.startswith(("SyntaxError", "ValueError")):
+            reason = (f"not valid for Python {sys.version_info[0]}.{sys.version_info[1]}, which runs tomofound, "
+                      "so its data flow was not analysed")
+        skipped.append({"target": path, "reason": reason})
+        raw += [(path, f) for f in result["findings"]]  # incomplete, so not cached
     for key, found in fresh.items():
-        path = copies[key.split(":", 1)[1]][0]
-        raw += [(path, f) for f in found]
+        raw += [(owner[key], f) for f in found]
     fresh.update({k: v for k, v in trivy_cache.items() if k.startswith("trivy:") and k not in entries})
 
-    findings = _merge(raw, by_path, shas, copies)
+    findings = _merge(raw, by_path, shas, copies, private)
     if not t.external:
         findings += _loose_permissions(files)
-    _apply_decisions(findings, shas)
+    _apply_decisions(findings, shas, by_path)
+    to_read, unread = _reading_list(files, shas, t.external, servers)
+    skipped += unread
     findings.sort(key=lambda f: (report.SEVERITIES.index(f["severity"]), f["item"], f["file"], f["line"]))
     for n, f in enumerate(findings, 1):
         f["id"] = f"f{n}"
@@ -381,24 +429,33 @@ def scan(target: str, progress=lambda message: None) -> dict:
                   "seconds": round(time.monotonic() - began, 1)},
         "skipped": skipped,
         "findings": findings,
-        "to_read": _reading_list(files, shas, t.external),
-        "shas": {p: s for p, s in shas.items() if _is_key_file(p)},
+        "to_read": to_read,
+        "shas": shas,
     }
     record["reports"] = write_report(record)
     return record
 
 
-def _merge(raw, by_path, shas, copies) -> list:
-    """Attach context, and report identical files once."""
+def _merge(raw, by_path, shas, copies, private) -> list:
+    """Attach context, and report identical files and repeats on a line once."""
     out = {}
     for path, f in raw:
-        first = copies.get(shas.get(path), [path])[0]
+        first = path
+        if f["detected_by"] == "Trivy":  # looks at every copy; the pattern checks at one
+            first = copies.get(shas.get(path), [path])[0]
         provenance = f.get("provenance")
-        rule = f.get("rule") or (provenance["rule_id"] if provenance else f"ast:{f['category']}")
+        rule = f.get("rule") or (provenance["rule_id"] if provenance
+                                 else f"{f['detected_by'].lower()}:{f['category']}")
         key = (first, rule, f["line"])
+        lines = set(f.get("lines") or ())
         if key in out:
-            continue
+            lines |= set(out[key].get("lines") or ())
+            if report.SEVERITIES.index(out[key]["severity"]) <= report.SEVERITIES.index(f["severity"]):
+                out[key].update({"lines": sorted(lines)} if lines else {})
+                continue
         known = by_path.get(first)
+        # Trivy quotes the text around a secret, which in these files is history.
+        quotable = os.path.realpath(first) not in private or f["detected_by"] != "Trivy"
         out[key] = {
             "rule": rule,
             "category": f["category"],
@@ -407,14 +464,16 @@ def _merge(raw, by_path, shas, copies) -> list:
             "file": first,
             "line": f["line"],
             "description": f["description"],
-            "snippet": _mask(f.get("snippet") or ""),
+            "snippet": intake.mask(f.get("snippet") or "") if quotable else "",
             "detected_by": f["detected_by"],
-            "evidence": "strong" if f["detected_by"] == "Trivy" else "pattern",
+            "evidence": "strong" if f["detected_by"] == "Trivy" and not f.get("lead") else "pattern",
             "state": "open",
         }
+        if lines:
+            out[key]["lines"] = sorted(lines)
         if provenance:
             out[key]["provenance"] = provenance
-        if others := copies.get(shas.get(first), [])[1:]:
+        if others := [p for p in copies.get(shas.get(first), []) if p != first]:
             out[key]["also_in"] = others
     return list(out.values())
 
@@ -436,39 +495,59 @@ def _loose_permissions(files) -> list:
     return out
 
 
-def _reading_list(files, shas, external) -> list:
-    """Key files nobody has read in their current form, within a size budget."""
+def _reading_list(files, shas, external, servers) -> tuple[list, list]:
+    """Key files nobody has read in their current form, within a size budget.
+    -> (paths, skipped entries for what did not fit)"""
     read = _load(DECISIONS_PATH).get("read", {})
-    left, out, seen = READING_BUDGET[external], [], set()
-    for f in files:
+    left, out, waiting, seen = READING_BUDGET[external], [], [], set()
+    for f in sorted(files, key=lambda f: f.path not in servers):
         sha = shas.get(f.path)
-        if (f.kind == "credential" or f.name in intake.MCP_ONLY or not _is_key_file(f.path)
-                or not sha or sha in read or sha in seen):
+        if (f.kind == "credential" or not sha or sha in read or sha in seen
+                or not (f.path in servers or _is_key_file(f.path) and f.name not in intake.MCP_ONLY)):
             continue
         seen.add(sha)
-        size = os.path.getsize(f.path)
-        if size <= left:
+        size = 1000 if f.path in servers else os.path.getsize(f.path)
+        if size <= left or not out:
             left -= size
             out.append(f.path)
-    return out
+        else:
+            waiting.append(f.path)
+    if not waiting:
+        return out, []
+    return out, [{"target": f"{len(waiting)} key file(s), such as {os.path.basename(waiting[0])}",
+                  "reason": "too much to read at once; scan again after the review for the next part", "reading": True,
+                  **({} if external else {"minor": True})}]
 
 
 # --- Review -------------------------------------------------------------------
 
-def _decision_key(f: dict, shas: dict) -> str | None:
-    sha = shas.get(f["file"])
-    return f"{sha}:{f['rule']}" if sha else None
-
-
-def _apply_decisions(findings, shas) -> None:
-    """Re-use earlier dismissals, for exactly the same file content and rule."""
-    dismissed = _load(DECISIONS_PATH).get("dismissed", {})
+def _apply_decisions(findings, shas, by_path) -> None:
+    """Bring back what earlier reviews decided about exactly the same content:
+    dismissals, confirmations, and findings a reviewer added."""
+    store = _load(DECISIONS_PATH)
     for f in findings:
-        key = _decision_key(f, shas)
-        f["key"] = key
-        if key in dismissed:
-            f["state"] = "dismissed"
-            f["reason"] = f"{dismissed[key]['reason']} (decided {dismissed[key]['on']})"
+        sha = shas.get(f["file"])
+        f["key"] = f"{sha}:{f['rule']}:{f['line']}" if sha else None
+        for state in ("dismissed", "confirmed"):
+            if decided := store.get(state, {}).get(f["key"]):
+                f["state"] = state
+                f["reason"] = f"{decided['reason']} (decided {decided['on']})".strip()
+    path_of = {}
+    for path, sha in shas.items():
+        path_of.setdefault(sha, path)
+    for key, added in store.get("added", {}).items():
+        if path := path_of.get(key.split(":", 1)[0]):
+            findings.append({**added["finding"], "key": key, "file": path, "item": by_path[path].item,
+                             "reason": f"found in the review of {added['on']}"})
+
+
+def _path_in_scan(record: dict, shown: str) -> str:
+    """The scanned file a reviewer means; they see paths relative to the target."""
+    full = os.path.expanduser(intake.unshow(shown))
+    for path in [full] + [os.path.normpath(os.path.join(r, full)) for r in record["roots"]]:
+        if path in record["shas"]:
+            return path
+    return shown
 
 
 def write_report(record: dict) -> dict:
@@ -484,12 +563,13 @@ def load_scan(scan_id: str) -> dict:
     return record
 
 
-def review(scan_id: str, dismiss=(), confirm=(), add=(), files_read=()) -> dict:
-    """Apply a reviewer's decisions and rewrite the report."""
+def review(scan_id: str, dismiss=(), confirm=(), add=(), contents_read=()) -> dict:
+    """Apply a reviewer's decisions and rewrite the report. `contents_read`:
+    content ids of the files the reviewer has read to the end."""
     record = load_scan(scan_id)
     by_id = {f["id"]: f for f in record["findings"]}
     today = datetime.date.today().isoformat()
-    remembered, unknown = {}, []
+    remembered, added, unknown = {}, {}, []
     for state, decisions in (("dismissed", dismiss), ("confirmed", confirm)):
         for d in decisions:
             reason = str(d.get("reason") or "").strip()
@@ -508,34 +588,44 @@ def review(scan_id: str, dismiss=(), confirm=(), add=(), files_read=()) -> dict:
         if severity not in report.SEVERITIES or not a.get("description"):
             raise ValueError("an added finding needs a description and a severity "
                              "(critical, high, medium or low)")
-        record["findings"].append({
-            "id": f"f{len(record['findings']) + 1}", "rule": "review", "key": None,
-            "category": str(a.get("category") or "OTHER").upper().replace(" ", "_"),
+        path = _path_in_scan(record, str(a.get("file") or ""))
+        finding = {
+            "rule": "review", "category": str(a.get("category") or "OTHER").upper().replace(" ", "_"),
             "severity": severity, "item": str(a.get("item") or "Found in review"),
-            "file": str(a.get("file") or ""), "line": int(a.get("line") or 0),
-            "description": str(a["description"]), "snippet": _mask(str(a.get("snippet") or ""))[:200],
+            "file": path, "line": int(a.get("line") or 0),
+            "description": str(a["description"]), "snippet": intake.mask(str(a.get("snippet") or ""))[:200],
             "detected_by": "AI review", "evidence": "strong", "state": "confirmed",
-        })
+        }
+        key = None
+        if sha := record["shas"].get(path):
+            key = f"{sha}:review:{_sha(json.dumps([finding['line'], finding['description']]).encode())[:12]}"
+            if any(f.get("key") == key for f in record["findings"]):
+                continue  # the same call sent twice
+            added[key] = {"finding": finding, "on": today}
+        record["findings"].append({"id": f"f{len(record['findings']) + 1}", "key": key, **finding})
     with _store_lock:
         store = _load(DECISIONS_PATH)
-        old = store.setdefault("dismissed", {})
+        for name in ("dismissed", "confirmed", "added", "read"):
+            store.setdefault(name, {})
         for key, (state, reason) in remembered.items():
-            old.pop(key, None)
-            if state == "dismissed":
-                old[key] = {"reason": reason, "on": today}
-        for path in files_read:
-            if sha := record["shas"].get(path):
-                store.setdefault("read", {})[sha] = today
+            if key in store["added"]:
+                if state == "dismissed":
+                    del store["added"][key]
+                continue
+            for name in ("dismissed", "confirmed"):
+                store[name].pop(key, None)
+            store[state][key] = {"reason": reason, "on": today}
+        store["added"].update(added)
+        for path in record["to_read"]:
+            if record["shas"].get(path) in contents_read:
+                store["read"][record["shas"][path]] = today
         _save(DECISIONS_PATH, store)
 
-    record["to_read"] = [p for p in record["to_read"] if p not in set(files_read)]
+    record["to_read"] = [p for p in record["to_read"] if record["shas"].get(p) not in contents_read]
     pending = [f for f in record["findings"] if f["state"] == "open" and not report.counts_now(f)]
-    if not pending:
-        record["reviewed"] = True
-        if record["external"] and record["to_read"]:
-            note = {"target": f"{len(record['to_read'])} key file(s)", "minor": True,
-                    "reason": "suggested for reading, not read in this review"}
-            record["skipped"] = [s for s in record["skipped"] if s["reason"] != note["reason"]] + [note]
+    # For something not installed yet, a key file nobody read keeps it open.
+    record["reviewed"] = not pending and not (record["external"] and record["to_read"])
+    if record["reviewed"]:
         intake.cleanup(record["cleanup"])
     record["reports"] = write_report(record)
     if unknown:

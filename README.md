@@ -31,7 +31,7 @@ You need Python 3.9 or newer as `python3`. macOS's own (`xcode-select --install`
 | **Claude Desktop** | Download `tomofound.mcpb` from the [latest release](https://github.com/rotoyang/tomofound/releases/latest) and open it |
 | **All of them at once**, or Gemini CLI | `curl -fsSL https://raw.githubusercontent.com/rotoyang/tomofound/main/setup.sh \| bash` |
 
-Then start a new session. The plugin and the `.mcpb` are available from the first release after v0.5.0.
+Then start a new session. The plugin and the `.mcpb` are available from v0.6.0 on.
 
 - `setup.sh` runs on macOS and Linux and sets up only the clients it finds. `--claude`, `--codex` or `--gemini` limits it to one. Windows is not supported yet.
 - Trivy, which does the CVE and stored-secret checks, downloads by itself in the background the first time the server starts (about 50 MB). Its CVE database follows with the first scan that includes dependencies, and takes about 1.9 GB of disk. A `trivy` already on your `PATH` is used instead. Set `TOMOFOUND_NO_DOWNLOADS=1` to prevent the download.
@@ -74,7 +74,7 @@ From a terminal or in CI, without an AI:
 python3 ~/.tomofound/server/trivy_server.py scan ./my-plugin
 ```
 
-Exit code 0 is SAFE or CAUTION, 1 is HIGH RISK or AVOID, 3 means some matches still need a person.
+Exit code 0 is SAFE or CAUTION, 1 is HIGH RISK or AVOID, 3 means some matches still need a person or a check did not run.
 
 ## How it works
 
@@ -88,7 +88,7 @@ Exit code 0 is SAFE or CAUTION, 1 is HIGH RISK or AVOID, 3 means some matches st
    | File permissions | credential files other accounts can read |
 
 2. **Your AI reviews.** A document *about* an attack matches the same pattern as the attack itself, so pattern matches are leads: they do not count toward the score until reviewed. For something not yet installed, it also reads the files an assistant would obey (skills, hooks, manifests, install scripts).
-3. **`review`** records the decisions and gives the verdict. A dismissal needs a reason, is printed in the report, and is remembered only while the file stays byte-for-byte the same.
+3. **`review`** records the decisions and gives the verdict. A dismissal needs a reason and is printed in the report. Decisions, and problems found by reading, are remembered while the file stays byte-for-byte the same. Something not yet installed is not SAFE until its key files have been read.
 
 | Verdict | Score | Meaning |
 |---|---|---|
@@ -131,13 +131,15 @@ Another 12 such patterns were taken out of 5 rules that stay: the words "bash" a
 ### Limits
 
 - Regexes and AI reviewers both miss things. SAFE means nothing was found, not that nothing is there.
-- `node_modules` and virtual environments are checked for known CVEs through the lock file, not read.
+- `node_modules` and virtual environments are not read, only checked for known CVEs through a lock file. When a repository or archive ships them, the verdict is at best INCOMPLETE.
+- Compiled programs and nested archives cannot be checked; they are listed as a gap. Images, fonts, audio, video and PDF are not looked at, nor are `.csv`, `.xsd` and `.css`.
+- Secrets in documentation, tests and examples are often samples, so they are leads to review, not findings.
 - Without a lock file or pinned versions, dependencies cannot be matched to CVEs.
 - Files over 8 MB are listed in the report as not checked.
 
 ### Privacy
 
-Scans run on your computer. The AI you use sees file contents only through `read_file`, which opens files from the current scan or an extension directory and withholds the values in credential files (`.env`, `auth.json`, `oauth_creds.json`, `credentials.json`). `~/.ssh`, `~/.aws` and similar directories are never opened. Of `~/.claude.json` and Claude Desktop's configuration only the MCP server entries are used, without their environment values.
+Scans run on your computer. The AI you use sees file contents only through `read_file`, which opens files from the current scan or an extension directory and withholds the values in credential files (`.env`, `auth.json`, `oauth_creds.json`, `credentials.json`, `.credentials.json`, `.npmrc` and similar). `~/.ssh`, `~/.aws` and similar directories are never opened. Of `~/.claude.json` and Claude Desktop's configuration only the MCP server entries are used, without their environment and header values. Trivy, on your computer, also checks these files for stored secrets; the report then gives the kind and line, not the text around it.
 
 ## Troubleshooting
 
@@ -183,12 +185,12 @@ For maintainers only, never on a user's machine: `PyYAML >=6,<7` ([MIT](https://
 | `github.com/rotoyang/tomofound` at the release tag | tomofound itself | By Claude Code or Codex, when you install or update the plugin |
 | `github.com/Agent-Threat-Rule/agent-threat-rules/archive/refs/tags/v4.3.1.tar.gz` | The rules | Maintainers and CI, building `atr_rules.json`. Never on a user's machine. |
 
-Nothing is ever sent about you, your files or your results. `network.hosts` in `.claude-plugin/plugin.json` repeats the hosts for Claude Code, as information; Claude Code does not enforce the list.
+Nothing is ever sent about you, your files or your results. There is no tomofound server: scans use your computer and your own AI subscription. Trivy's usage reporting and version check (`check.trivy.dev`) are switched off. `network.hosts` in `.claude-plugin/plugin.json` repeats the hosts for Claude Code, as information; Claude Code does not enforce the list.
 
 ### Files written
 
 - `~/.cache/trivy` (macOS: `~/Library/Caches/trivy`), by Trivy: its CVE database, about 1.9 GB unpacked, fetched the first time a scan includes dependencies.
-- `~/.tomofound/`: the server (`setup.sh` only), Trivy, reports, `cache.json` (results by content hash), `decisions.json` (your dismissals), and repositories being scanned, deleted after the review or after a day.
+- `~/.tomofound/`: the server (`setup.sh` only), Trivy, reports, `cache.json` (results by content hash), `decisions.json` (what reviews decided and found), and repositories being scanned, deleted after the review or after a day.
 - By `setup.sh`, for the clients it finds: the `tomofound` entry in `claude_desktop_config.json`, `~/.codex/config.toml` and `~/.gemini/settings.json`, and the skill in `~/.codex/skills/security-scan/` and `~/.gemini/skills/security-scan/`. A configuration it cannot parse is left alone.
 
 ### Repository assets

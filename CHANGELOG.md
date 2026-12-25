@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-25
+
 Compared with v0.5.0. **Verdicts will differ from earlier versions**, see *Scoring*.
 
 ### Install
@@ -19,12 +21,18 @@ Compared with v0.5.0. **Verdicts will differ from earlier versions**, see *Scori
 - Each file is checked in a separate process that is stopped after 20 seconds, so a file built to stall regexes is reported instead of hanging the scan.
 - Also scans `dist/`, `build/` and hidden directories, code files with the ATR rules, Claude Desktop extensions, `~/.agents/skills`, and `.mcpb`, `.dxt` and `.skill` archives.
 - `python3 trivy_server.py scan <target>` for terminals and CI.
+- Files are recognised by content as well as by name: scripts without an extension, `.txt`, `.html`, `.bat` and other text are checked, and compiled files and nested archives are listed as not checked.
+- Lock files of Ruby, PHP, .NET, Java, Elixir, Dart, Swift and others are looked up for CVEs.
+- MCP servers registered in `~/.claude.json` and Claude Desktop's configuration are put in front of the reviewer.
+- `CODEX_HOME` and `CLAUDE_CONFIG_DIR` are respected.
 
 ### Scoring
 - A pattern match no longer raises the score until it is confirmed in review (#41, #42). Before, scanning a repository that *describes* attacks always gave 100/100 AVOID.
 - Dismissals need a reason, appear in the report and are remembered for the exact file content.
 - All CVEs of one package version are one finding, and CVEs alone reach at most HIGH RISK.
-- A scan in which a check could not run says INCOMPLETE instead of SAFE.
+- A scan in which a check could not run says INCOMPLETE instead of SAFE, and the terminal command exits with 3.
+- Something not yet installed is not SAFE until its key files have been read.
+- What a reviewer confirmed or found by reading returns in the next scan of the same content.
 
 ### Removed checks
 - 196 of 844 ATR rules that cannot work on files, and 12 single patterns in other rules that match ordinary text. The README lists the reasons and what it costs.
@@ -33,8 +41,11 @@ Compared with v0.5.0. **Verdicts will differ from earlier versions**, see *Scori
 
 ### Security
 - The unpacked Trivy binary's hash is recorded at install and checked before each use. A managed copy that was altered or is off the pin is replaced; one on `PATH` is left alone (#40).
-- `read_file` is limited to scanned files and extension directories, and withholds credential values. `~/.claude.json` is no longer readable.
-- Links in a scanned repository that lead outside it are reported, not followed.
+- `read_file` is limited to scanned files and extension directories, and withholds credential values. Of `~/.claude.json` only the MCP servers can be read, and transcripts not at all.
+- Links in a scanned repository that lead outside it are reported, not followed. Links to its own directories are followed.
+- A scanned directory can no longer switch off its own checks with `.trivyignore` or `trivy.yaml`.
+- Secrets are looked for in Markdown, tests and examples too, as leads to review. Trivy skips those by default, and a skill is Markdown.
+- Trivy's usage reporting and version check are switched off.
 
 ### Fixed
 - A second scan skipped unchanged files without repeating what had been found in them, so an infected tree looked clean the second time.

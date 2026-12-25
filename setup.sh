@@ -11,7 +11,7 @@ set -euo pipefail
 # The release to install. A tag, never `main`: a commit must not reach users
 # before a release says so. Bumped by scripts/release.py.
 # To try unreleased code on purpose:  TOMOFOUND_REF=main bash setup.sh
-TOMOFOUND_REF="${TOMOFOUND_REF:-v0.5.0}"
+TOMOFOUND_REF="${TOMOFOUND_REF:-v0.6.0}"
 
 DATA_ROOT="$HOME/.tomofound"
 

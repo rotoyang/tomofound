@@ -34,7 +34,7 @@ class StdioServer:
         self._out = None
 
     def _send(self, message: dict) -> None:
-        data = json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False).encode("utf-8") + b"\n"
+        data = json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False).encode("utf-8", "replace") + b"\n"
         with self._lock:
             try:
                 self._out.write(data)

@@ -18,11 +18,13 @@ import json
 import os
 import re
 from collections import defaultdict
+from itertools import islice
 
 RULES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "atr_rules.json")
 RULE_URL = "https://github.com/Agent-Threat-Rule/agent-threat-rules/blob"
 
 GRAM = 5
+MATCHES_SHOWN = 20  # lines reported per rule and file
 NON_ASCII = "\x80"  # appended by normalise() to any text that is not pure ASCII
 
 # Non-ASCII characters that case-insensitive regexes treat as ASCII letters.
@@ -124,27 +126,30 @@ class Catalog:
                 if self._patterns[n][2] is None or self._possible(self._patterns[n][2], text, grams)]
 
     @staticmethod
-    def _search(pattern: dict, content: str, lowered: str):
-        """Same result as regex.search(content), trying only possible starts."""
+    def _matches(pattern: dict, content: str, lowered: str):
+        """Same results as regex.finditer(content), trying only possible starts."""
         regex = pattern.get("compiled")
         if regex is None:
             regex = pattern["compiled"] = re.compile(pattern["re"])
         starts = pattern.get("start")
         if starts is None or len(lowered) != len(content):
-            return regex.search(content)
+            yield from regex.finditer(content)
+            return
         places = set()
         for s in starts:
             at = lowered.find(s)
             while at >= 0:
                 places.add(at)
                 at = lowered.find(s, at + 1)
+        end = 0
         for at in sorted(places):
-            if m := regex.match(content, at):
-                return m
-        return None
+            if at >= end and (m := regex.match(content, at)):
+                yield m
+                end = m.end()
 
     def match(self, content: str) -> list:
-        """Findings for one file body, at most one per rule."""
+        """Findings for one file body, one per rule. `lines` has the other lines
+        it matches, so that a harmless first match cannot stand in for them."""
         if not content:
             return []
         lowered = _lower(content)
@@ -155,24 +160,20 @@ class Catalog:
         findings = []
         for r in sorted(by_rule):
             rule, patterns = self.rules[r], by_rule[r]
-            hit = None
-            if rule["mode"] == "all":
-                if len(patterns) == len(rule["patterns"]):
+            if rule["mode"] == "all" and len(patterns) < len(rule["patterns"]):
+                continue
+            hits = []
+            for p in patterns:
+                found = [(p, m) for m in islice(self._matches(p, content, lowered), MATCHES_SHOWN)]
+                if rule["mode"] == "all" and not found:
                     hits = []
-                    for p in patterns:
-                        m = self._search(p, content, lowered)
-                        if not m:
-                            break
-                        hits.append((p, m))
-                    else:
-                        hit = hits[0]
-            else:
-                for p in patterns:
-                    if m := self._search(p, content, lowered):
-                        hit = (p, m)
-                        break
-            if hit:
-                findings.append(self._finding(rule, *hit, content))
+                    break
+                hits += found
+            if hits:
+                finding = self._finding(rule, *hits[0], content)
+                lines = {content.count("\n", 0, m.start()) + 1 for _, m in hits} - {finding["line"]}
+                finding["lines"] = sorted(lines)[:MATCHES_SHOWN]
+                findings.append(finding)
         return findings
 
     def _finding(self, rule, pattern, m, content):

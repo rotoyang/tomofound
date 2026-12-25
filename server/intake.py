@@ -3,6 +3,7 @@ fetching a repository or archive, and reading files without leaking secrets."""
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
@@ -32,7 +33,7 @@ DATA_ROOT = _home_path(".tomofound")
 TOOLS_DIR = os.path.join(DATA_ROOT, "tools")
 CLONE_PREFIX = "tomofound-scan-"
 
-FILE_READ_LIMIT = 1024 * 1024  # 1 MB
+FILE_LIMIT = 8 * 1024 * 1024  # larger files are reported, not read
 ZIP_DOWNLOAD_LIMIT = 50 * 1024 * 1024  # 50 MB compressed
 ZIP_UNCOMPRESSED_LIMIT = 200 * 1024 * 1024  # 200 MB total uncompressed
 ZIP_MEMBER_LIMIT = 10000  # max entries in an archive
@@ -40,15 +41,28 @@ ZIP_MEMBER_LIMIT = 10000  # max entries in an archive
 # Claude Desktop extensions, packaged skills and plugins are all zip files.
 ARCHIVE_EXTS = (".zip", ".mcpb", ".dxt", ".skill", ".plugin")
 
-LOCKFILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock",
-             "Pipfile.lock", "go.sum", "Cargo.lock"}
-MANIFESTS = {"package.json", "requirements.txt", "pyproject.toml", "go.mod", "Cargo.toml"}
+# What Trivy reads for known CVEs. Lock files are generated, so nothing else
+# reads them; manifests also hold scripts and are pattern-checked.
+LOCKFILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "poetry.lock", "uv.lock",
+             "pylock.toml", "Pipfile.lock", "go.sum", "Cargo.lock", "Gemfile.lock", "composer.lock",
+             "packages.lock.json", "conan.lock", "mix.lock", "pubspec.lock", "Podfile.lock",
+             "Package.resolved", "gradle.lockfile"}
+MANIFESTS = {"package.json", "requirements.txt", "pyproject.toml", "go.mod", "Cargo.toml", "pom.xml",
+             "packages.config", "Directory.Packages.props", "environment.yml", "environment.yaml"}
+_DEPENDENCY_EXTS = (".gradle.lockfile", ".sbt.lock", ".deps.json")
 CODE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs", ".sh",
              ".bash", ".zsh", ".ps1", ".rb", ".php")
 TEXT_EXTS = (".md", ".mdc", ".json", ".toml", ".yaml", ".yml")
-# Only trees that are third-party by definition (Trivy covers them through the
-# lockfile) or not content. dist/, build/ and dot-directories ARE scanned: that
-# is where a plugin's shipped code lives, and an obvious place to hide a payload.
+# Not text, and nothing runs them. Anything else that is not text is reported.
+MEDIA_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".icns", ".bmp", ".tif", ".tiff", ".avif",
+              ".heic", ".ttf", ".otf", ".woff", ".woff2", ".eot", ".mp3", ".mp4", ".m4a", ".wav", ".ogg",
+              ".flac", ".mov", ".webm", ".pdf")
+# Bulk data and styling: text, but neither instructions nor code.
+DATA_EXTS = (".csv", ".tsv", ".xsd", ".css", ".map")
+_PROGRAM_MAGIC = (b"\x7fELF", b"MZ", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\0asm")
+# Third-party trees and generated files. dist/, build/ and dot-directories ARE
+# scanned: that is where a plugin's shipped code lives, and an obvious place to
+# hide a payload.
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv"}
 
 _CLAUDE_APP = (("Library", "Application Support", "Claude") if os.name != "nt"
@@ -94,6 +108,8 @@ STANDARD_ROOTS = {
 }
 CLIENT_ALIASES = {"claude": "claude", "codex": "codex", "openai": "codex",
                   "chatgpt": "codex", "gemini": "gemini"}
+# A client's directory can be moved with an environment variable.
+_MOVED_HOMES = {".codex": "CODEX_HOME", ".claude": "CLAUDE_CONFIG_DIR"}
 # These hold far more than extension settings (history, project data), so only
 # their MCP server entries are looked at.
 MCP_ONLY = {".claude.json", "claude_desktop_config.json"}
@@ -112,8 +128,13 @@ _SENSITIVE_HOME_SUBDIRS = (
 _GITHUB_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?$")
 
 
-def _ensure_trailing_sep(p: str) -> str:
-    return p if p.endswith(os.sep) else p + os.sep
+def standard_roots(clients=STANDARD_ROOTS) -> list:
+    """[(path, components that name one extension)] for these clients."""
+    out = []
+    for parts, depth in (r for c in clients for r in STANDARD_ROOTS[c]):
+        moved = os.environ.get(_MOVED_HOMES.get(parts[0], ""))
+        out.append((os.path.join(os.path.abspath(moved), *parts[1:]) if moved else _home_path(*parts), depth))
+    return out
 
 
 def _is_safe_root(root: str) -> bool:
@@ -144,6 +165,8 @@ class Target:
         self.roots = roots          # [(absolute path, components that name an item)]
         self.external = external    # not installed yet: a path, clone or archive
         self.cleanup = cleanup      # temp directory to delete when done
+        self.linked = []            # directories reached through a link; Trivy does not follow those
+        self.fingerprint = {}       # path -> (size, ctime), for every file in the tree
 
 
 def resolve_target(target: str) -> Target:
@@ -154,9 +177,11 @@ def resolve_target(target: str) -> Target:
     name = target.lower()
     if not target or name in CLIENT_ALIASES:
         clients = [CLIENT_ALIASES[name]] if target else list(STANDARD_ROOTS)
-        roots = [(_home_path(*parts), depth) for c in clients for parts, depth in STANDARD_ROOTS[c]]
-        return Target(f"installed {clients[0] if target else 'AI tool'} extensions",
-                      [r for r in roots if os.path.exists(r[0])], external=False)
+        label = f"installed {clients[0] if target else 'AI tool'} extensions"
+        roots = [r for r in standard_roots(clients) if os.path.exists(r[0])]
+        if not roots:
+            raise ValueError(f"no {label} found on this computer")
+        return Target(label, roots, external=False)
 
     fetched = None
     if target.lower().split("?", 1)[0].endswith(ARCHIVE_EXTS):
@@ -187,11 +212,11 @@ class File:
 
 
 def kind_of(name: str) -> str | None:
-    """credential | lock | manifest | code | text | None (not scanned)."""
+    """credential | lock | manifest | code | text | None (decided by content)."""
     low = name.lower()
     if _is_credential_file(low):
         return "credential"
-    if name in LOCKFILES:
+    if name in LOCKFILES or low.endswith((".gradle.lockfile", ".sbt.lock")):
         return "lock"
     if name in MANIFESTS:
         return "manifest"
@@ -202,73 +227,140 @@ def kind_of(name: str) -> str | None:
     return None
 
 
+def is_dependency_file(name: str) -> bool:
+    return name in LOCKFILES or name in MANIFESTS or name.lower().endswith(_DEPENDENCY_EXTS)
+
+
+def _kind_by_content(path: str) -> str:
+    """For names that say nothing: text | data | media | opaque."""
+    low = path.lower()
+    with open(path, "rb") as f:
+        head = f.read(8192)
+    if head.startswith(b"#!"):
+        return "code"
+    if head.startswith(_PROGRAM_MAGIC):
+        return "opaque"
+    if low.endswith(MEDIA_EXTS):
+        return "media"
+    if os.path.basename(low) in (".ds_store", "thumbs.db"):
+        return "media"
+    if b"\0" in head and head[:2] not in (b"\xff\xfe", b"\xfe\xff"):
+        return "opaque"
+    return "data" if low.endswith(DATA_EXTS) else "text"
+
+
 def collect(target: Target) -> tuple[list, list]:
     """-> ([File], [{target, reason}] for anything left out). Entries marked
     `minor` are expected limits; the rest mean the scan is incomplete."""
     files, skipped, seen = [], [], set()
-    target.fingerprint = {}  # path -> (size, ctime), for every file in the tree
+    unread = {"opaque": [], "cache": [], "data": []}
+
+    def skip(path, reason, minor=False):
+        skipped.append({"target": path, "reason": reason, **({"minor": True} if minor else {})})
 
     def add(path, item, boundary):
         real = os.path.realpath(path)
         # A link may not lead a scan (and its report) into private files.
         if os.path.islink(path) and not (
                 real.startswith(boundary + os.sep) or (not target.external and _is_safe_root(real))):
-            skipped.append({"target": path, "reason": f"symbolic link leading outside, to {real}"})
+            skip(path, f"symbolic link leading outside, to {real}")
             return
         if real in seen or not os.path.isfile(real):
             return
         seen.add(real)
-        st = os.stat(real)
-        target.fingerprint[real] = (st.st_size, st.st_ctime_ns)
         f = File(path, item)
-        if f.kind:
+        try:
+            st = os.stat(real)
+            if f.kind is None:
+                f.kind = _kind_by_content(real)
+        except OSError as e:
+            skip(path, e.strerror or "unreadable")
+            return
+        target.fingerprint[real] = (st.st_size, st.st_ctime_ns)
+        if f.kind in unread:
+            unread[f.kind].append(path)
+        elif f.kind != "media":
             files.append(f)
 
-    def walk(root, item_of):
-        boundary = os.path.realpath(root)
-        for here, dirs, names in os.walk(root, onerror=lambda e: skipped.append(
-                {"target": e.filename, "reason": e.strerror or "unreadable"})):
-            for d in dirs:
-                if d in ("node_modules", ".venv", "venv"):
-                    skipped.append({"target": os.path.join(here, d), "minor": True, "reason":
-                                    "third-party packages: checked for known CVEs through the lock file, not read"})
+    def leave_out(path, names):
+        if os.path.basename(path) == "__pycache__":
+            unread["cache"].append(path)
+            return
+        locked = any(n in LOCKFILES or n == "requirements.txt" for n in names)
+        # In a working copy these are the result of an install. Shipped inside a
+        # repository or an archive, they are code that nobody looked at.
+        skip(path, "third-party packages, not read; " + (
+            "checked for known CVEs through the lock file" if locked
+            else "no lock file beside them, so not checked for known CVEs either"), minor=not target.cleanup)
+
+    def walk(root, item_of, boundary, linked):
+        for here, dirs, names in os.walk(root, onerror=lambda e: skip(e.filename, e.strerror or "unreadable")):
+            for d in sorted(dirs):
+                path = os.path.join(here, d)
+                if d in SKIP_DIRS:
+                    if d != ".git":
+                        leave_out(path, names)
+                elif os.path.islink(path) and not (here == root and path in top_links):
+                    # os.walk does not enter these. Inside the tree they can
+                    # lead to a directory that is skipped under its own name.
+                    real = os.path.realpath(path)
+                    if not real.startswith(boundary + os.sep):
+                        if real != boundary:
+                            skip(path, f"symbolic link leading outside, to {real}")
+                    elif real not in linked:
+                        linked.add(real)
+                        if SKIP_DIRS.intersection(os.path.relpath(real, boundary).split(os.sep)):
+                            target.linked.append(path)
+                        walk(path, item_of, boundary, linked)
             dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
             for name in sorted(names):
                 path = os.path.join(here, name)
                 add(path, item_of(path), boundary)
 
     for root, depth in target.roots:
+        top_links = []
         if os.path.isfile(root):
             add(root, os.path.basename(root), os.path.realpath(os.path.dirname(root)))
         elif depth == 0:
-            walk(root, lambda path: target.label.rstrip("/").rsplit("/", 1)[-1])
+            label = target.label.rstrip("/").rsplit("/", 1)[-1]
+            walk(root, lambda path, label=label: label, os.path.realpath(root), set())
         else:
+            # People keep skills in a dotfiles repo and link them in, so links
+            # at the top level may lead elsewhere.
+            top_links = [e.path for e in os.scandir(root) if e.is_symlink() and e.is_dir()]
+
             def item_of(path, root=root, depth=depth):
-                parts = os.path.relpath(path, root).split(os.sep)
-                return "/".join(parts[:depth])
-            walk(root, item_of)
-            # People keep skills in a dotfiles repo and link them in; os.walk
-            # does not follow directory links, so do it once, at the top level.
-            for name in sorted(os.listdir(root)):
-                link = os.path.join(root, name)
-                if os.path.islink(link) and os.path.isdir(link):
-                    if _is_safe_root(link):
-                        walk(link, lambda path, name=name: name)
-                    else:
-                        skipped.append({"target": link, "reason": "symbolic link to a location that is off limits"})
+                return "/".join(os.path.relpath(path, root).split(os.sep)[:depth])
+            walk(root, item_of, os.path.realpath(root), set())
+            for link in sorted(top_links):
+                if _is_safe_root(link):
+                    target.linked.append(link)
+                    walk(link, lambda path, name=os.path.basename(link): name, os.path.realpath(link), set())
+                else:
+                    skip(link, "symbolic link to a location that is off limits")
+    for kind, reason, minor in (("opaque", "compiled or packed files; their content was not checked", not target.external),
+                                ("cache", "compiled Python, not checked", not target.cleanup),
+                                ("data", "data and style files, not checked", True)):
+        if paths := unread[kind]:
+            more = f" and {len(paths) - 5} more" if len(paths) > 5 else ""
+            skip(", ".join(os.path.basename(p) for p in paths[:5]) + more, reason, minor)
+    if not files:
+        skip(target.label, "no file that can be checked was found")
     return files, skipped
 
 
 CREDENTIAL_READ_LIMIT = 10 * 1024 * 1024  # 10 MiB
-_CREDENTIAL_BASENAMES = frozenset({"oauth_creds.json", "credentials.json", "auth.json"})
+_CREDENTIAL_JSON = frozenset({"oauth_creds.json", "credentials.json", ".credentials.json", "auth.json"})
+_CREDENTIAL_NAMES = _CREDENTIAL_JSON | {".npmrc", ".pypirc", ".netrc", "_netrc", ".git-credentials", "id_rsa",
+                                        "id_dsa", "id_ecdsa", "id_ed25519"}
 _CREDENTIAL_NOTE = "credential file: values withheld"
-_ENV_WITHHELD = "content withheld: .env-style credential file"
+_WITHHELD = "content withheld: credential file"
 
 
 def _is_credential_file(path: str) -> bool:
     """True for files whose values must never reach the LLM verbatim."""
     name = os.path.basename(path).lower()
-    return name in _CREDENTIAL_BASENAMES or name == ".env" or name.endswith(".env") or name.startswith(".env.")
+    return name in _CREDENTIAL_NAMES or name == ".env" or name.endswith(".env") or name.startswith(".env.")
 
 
 def _redact_json_value(value):
@@ -296,16 +388,81 @@ def _redact_json_text(text: str) -> str:
         return "content withheld: unparseable JSON"
 
 
+def decode(data: bytes) -> str:
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", "replace")
+    return data.decode("utf-8-sig", "replace")
+
+
+_URL_LOGIN = re.compile(r"(?<=//)[^/@\s\"]+(?=@)")
+
+
+def mcp_servers_only(text: str, hide: bool = False) -> str:
+    """The MCP server entries of a client's main config, without environment and
+    header values. `hide` also removes what may be a key in arguments and URLs.
+    Raises ValueError when the file is not the JSON object it should be."""
+    config = json.loads(text)
+    if not isinstance(config, dict):
+        raise ValueError("not a JSON object")
+    projects = config.get("projects")
+    groups = [("", config)] + [(f" ({path})", p) for path, p in
+                               (projects.items() if isinstance(projects, dict) else ()) if isinstance(p, dict)]
+    servers = {}
+    for suffix, group in groups:
+        entries = group.get("mcpServers")
+        for name, server in entries.items() if isinstance(entries, dict) else ():
+            if isinstance(server, dict):
+                server = {k: dict.fromkeys(v, "…") if k in ("env", "headers") and isinstance(v, dict) else v
+                          for k, v in server.items()}
+            else:
+                server = f"not a valid entry ({type(server).__name__})"
+            servers[name + suffix] = server
+    if not servers:
+        return ""
+    out = json.dumps({"mcpServers": servers}, indent=1, ensure_ascii=False)
+    out = out.encode("utf-8", "replace").decode("utf-8")
+    return mask(_URL_LOGIN.sub("…", out)) if hide else out
+
+
+_LONG_TOKEN = re.compile(r"[A-Za-z0-9_+=-]{24,}")
+
+
+def mask(snippet: str) -> str:
+    """Pattern rules run on config files too; a matched key must not be echoed."""
+    return _LONG_TOKEN.sub(lambda m: f"{m[0][:4]}…({len(m[0])} chars)", snippet)
+
+
+def show(path: str) -> str:
+    """A path for output. File names need not be valid Unicode, and a lone
+    surrogate would make the whole reply invalid."""
+    return path.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def unshow(path: str) -> str:
+    """The reverse, for a path that comes back from the reader."""
+    return re.sub(r"\\u(dc[89a-f][0-9a-f])", lambda m: chr(int(m[1], 16)), path)
+
+
+def private_configs() -> set:
+    """The files in MCP_ONLY where the clients keep them. A file that merely has
+    such a name, in something being checked, is read like any other."""
+    return {os.path.realpath(r) for r, _ in standard_roots() if os.path.basename(r) in MCP_ONLY}
+
+
+def content_id(data: bytes) -> str:
+    """What decisions and readings are remembered by. For a private config, of
+    the part tomofound looks at; the rest of it changes all the time."""
+    return hashlib.sha256(data).hexdigest()
 
 
 def readable(path: str, roots: list) -> bool:
     """May the assistant read this file? Only inside what was scanned, or the
     clients' own extension directories. Links are resolved first."""
     real = os.path.realpath(os.path.expanduser(path))
-    allowed = [_home_path(d) for d in (".claude", ".codex", ".gemini", ".agents")] + list(roots)
+    allowed = list(roots)
     # Skills that are links into, say, a dotfiles repo: collect() followed these.
-    for parts, depth in (r for client in STANDARD_ROOTS.values() for r in client):
-        root = _home_path(*parts)
+    for root, depth in standard_roots():
+        allowed.append(root)
         if depth and os.path.isdir(root):
             allowed += [e.path for e in os.scandir(root) if e.is_symlink()]
     inside = any(real == r or real.startswith(r.rstrip(os.sep) + os.sep)
@@ -317,7 +474,8 @@ READ_CHUNK = 40_000  # characters per call, about 10k tokens
 
 
 def read_file(path: str, roots: list, offset: int = 0) -> dict:
-    """One file, a chunk at a time. Credential values are never returned."""
+    """One file, a chunk at a time. Credential values are never returned.
+    `content_id` says which version of the file the chunk came from."""
     if not readable(path, roots):
         return {"error": "path not permitted — only files from the current scan or the "
                          "clients' extension directories can be read"}
@@ -328,20 +486,27 @@ def read_file(path: str, roots: list, offset: int = 0) -> dict:
     if any(map(_is_credential_file, names)):
         # .env dialects disagree on quoting, so masking line by line leaks;
         # those are withheld outright. JSON keeps its shape, not its values.
-        if any(n.endswith(".env") or n.startswith(".env") for n in names) or not names & _CREDENTIAL_BASENAMES:
-            content = _ENV_WITHHELD
+        if not names & _CREDENTIAL_JSON or any(".env" in n for n in names):
+            content = _WITHHELD
         elif os.path.getsize(real) > CREDENTIAL_READ_LIMIT:
             content = "content withheld: too large"
         else:
             with open(real, encoding="utf-8", errors="replace") as f:
                 content = _redact_json_text(f.read())
         return {"redacted": True, "content": content, "note": _CREDENTIAL_NOTE}
-    if names & MCP_ONLY:
-        return {"error": "this file also holds private history; its MCP servers are in the scan result"}
-    with open(real, encoding="utf-8", errors="replace") as f:
-        text = f.read(FILE_READ_LIMIT * 4)
-    chunk = text[max(0, offset):max(0, offset) + READ_CHUNK]
-    result = {"content": chunk}
+    if os.path.getsize(real) > FILE_LIMIT:
+        return {"error": f"larger than {FILE_LIMIT >> 20} MB"}
+    with open(real, "rb") as f:
+        data = f.read()
+    text = decode(data)
+    if real in private_configs():
+        try:
+            data = mcp_servers_only(text).encode()
+            text = mcp_servers_only(text, hide=True) or "no MCP servers"
+        except ValueError:
+            return {"error": "not valid JSON"}
+    offset = max(0, offset)
+    result = {"content": text[offset:offset + READ_CHUNK], "content_id": content_id(data)}
     if offset + READ_CHUNK < len(text):
         result["next_offset"] = offset + READ_CHUNK
         result["total_chars"] = len(text)

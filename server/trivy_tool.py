@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import time
 import urllib.request
 import zipfile
@@ -335,23 +336,40 @@ def status() -> dict:
     return info
 
 
+# Where Trivy by default does not look for secrets, because documentation and
+# tests hold sample keys: its rule -> the path. A skill IS Markdown, so
+# tomofound looks there too, but what it finds is a lead for the reviewer.
+_QUIET_PLACES = {"markdown": r"\.md$", "tests": r"(?i)/test|-test|_test|\.test", "examples": "example",
+                 "vendor": "/vendor/", "locale-dir": "/locales?/"}
+
+
 def run(trivy: str, root: str, with_vulns: bool, timeout: float = 300) -> list:
     """Scan `root`; canonical findings with absolute paths. Raises RuntimeError
     when Trivy did not finish — an empty list always means it looked and found nothing."""
-    cmd = [trivy, "fs", "--scanners", "vuln,secret" if with_vulns else "secret",
-           "--skip-dirs", "**/node_modules", "--skip-dirs", "**/.venv",
-           "--format", "json", "--quiet", root]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                              encoding="utf-8", errors="replace")
-    except subprocess.TimeoutExpired as e:
-        raise RuntimeError(f"Trivy did not finish within {timeout:.0f}s") from e
+    # Trivy reads trivy.yaml, .trivyignore and trivy-secret.yaml from the current
+    # directory, which may be the very thing being checked. So it runs in one of ours.
+    with tempfile.TemporaryDirectory(prefix="tomofound-trivy-") as cwd:
+        config = os.path.join(cwd, "secrets.yaml")
+        with open(config, "w", encoding="utf-8") as f:
+            f.write("disable-allow-rules: [" + ", ".join(_QUIET_PLACES) + "]\n")
+        cmd = [trivy, "fs", "--scanners", "vuln,secret" if with_vulns else "secret",
+               "--skip-dirs", "**/node_modules", "--skip-dirs", "**/.venv", "--secret-config", config,
+               "--format", "json", "--quiet", os.path.realpath(root)]
+        # Without these Trivy reports usage to its maker and asks for its latest version.
+        env = {**os.environ, "TRIVY_DISABLE_TELEMETRY": "true", "TRIVY_SKIP_VERSION_CHECK": "true"}
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                                  encoding="utf-8", errors="replace", cwd=cwd, env=env)
+        except subprocess.TimeoutExpired as e:
+            raise RuntimeError(f"Trivy did not finish within {timeout:.0f}s") from e
     if proc.returncode != 0:
         lines = proc.stderr.strip().splitlines()
         raise RuntimeError(f"Trivy failed: {lines[-1][:200] if lines else 'no message'}")
     findings = normalize_trivy(json.loads(proc.stdout or "{}"))
     base = root if os.path.isdir(root) else os.path.dirname(root)
     for f in findings:
+        if f["category"] == "SECRET_LEAKAGE" and any(re.search(p, "/" + f["file"]) for p in _QUIET_PLACES.values()):
+            f["lead"] = True
         f["file"] = os.path.normpath(os.path.join(base, f["file"]))
     return findings
 

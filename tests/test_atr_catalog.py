@@ -103,7 +103,7 @@ def test_prefilter_never_hides_a_match():
                 continue
             hit = True
             assert n in CATALOG.candidates(text), (pattern["re"], text)
-            found = CATALOG._search(pattern, text, atr_catalog._lower(text))
+            found = next(CATALOG._matches(pattern, text, atr_catalog._lower(text)), None)
             assert found and found.span() == m.span(), (pattern["re"], text)
         covered += hit
     # The rest use lookarounds or backreferences the generator cannot satisfy;

@@ -158,3 +158,26 @@ def test_cves_of_one_package_are_one_finding(monkeypatch, tmp_path):
 def test_readme_names_the_pinned_version():
     readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
     assert trivy_tool._TRIVY_PIN in readme
+
+
+def test_trivy_takes_no_settings_from_the_scanned_directory(monkeypatch, tmp_path):
+    (tmp_path / ".trivyignore").write_text("github-pat")
+    seen = {}
+
+    def fake(cmd, **kwargs):
+        seen.update(kwargs, cmd=cmd, files=os.listdir(kwargs["cwd"]))
+        return subprocess.CompletedProcess(cmd, 0, "{}", "")
+    monkeypatch.setattr(trivy_tool.subprocess, "run", fake)
+    monkeypatch.chdir(tmp_path)
+    assert trivy_tool.run("trivy", ".", True) == []
+    assert seen["cmd"][-1] == os.path.realpath(tmp_path)
+    assert seen["cwd"] != str(tmp_path) and seen["files"] == ["secrets.yaml"]
+    assert seen["env"]["TRIVY_DISABLE_TELEMETRY"] == seen["env"]["TRIVY_SKIP_VERSION_CHECK"] == "true"
+
+
+def test_a_secret_in_documentation_or_tests_is_a_lead(monkeypatch, tmp_path):
+    secret = {"RuleID": "github-pat", "Severity": "CRITICAL", "StartLine": 1, "Match": "****"}
+    result(monkeypatch, json.dumps({"Results": [
+        {"Target": t, "Secrets": [secret]} for t in ("SKILL.md", "tests/a.py", "src/a.py")]}))
+    leads = {os.path.basename(f["file"]): f.get("lead", False) for f in trivy_tool.run("trivy", str(tmp_path), False)}
+    assert leads["SKILL.md"] and not leads["a.py"]

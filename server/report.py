@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 
+import intake
+
 SEVERITIES = ("critical", "high", "medium", "low")
 WEIGHTS = {"critical": 25, "high": 10, "medium": 3, "low": 1}
 ICONS = {"critical": "🔴", "high": "🟠", "medium": "⚠️", "low": "🔵"}
@@ -40,24 +42,28 @@ def assess(scan: dict) -> dict:
     if any(f["state"] == "confirmed" and f["severity"] == "critical" for f in counted):
         score = max(score, 75)  # somebody checked, and it is critical
 
+    incomplete = any(not s.get("minor") for s in scan["skipped"])
     if score > 50:
         verdict = "AVOID"
     elif score > 15:
         verdict = "HIGH_RISK"
-    elif pending or (scan["external"] and scan["to_read"] and not scan["reviewed"]):
+    elif pending or (scan["external"] and scan["to_read"]):
         verdict = "NEEDS_REVIEW"
     elif score:
         verdict = "CAUTION"
-    elif any(not s.get("minor") for s in scan["skipped"]):
+    elif incomplete:
         verdict = "INCOMPLETE"
     else:
         verdict = "SAFE"
     badge, meaning = VERDICTS[verdict]
+    if incomplete and verdict != "INCOMPLETE":
+        meaning += "; some checks did not run, see Coverage"
     return {
         "verdict": verdict,
         "badge": badge,
         "meaning": meaning,
         "score": score,
+        "incomplete": incomplete,
         "counted": {s: sum(f["severity"] == s for f in counted) for s in SEVERITIES},
         "to_review": len(pending),
         "dismissed": sum(f["state"] == "dismissed" for f in scan["findings"]),
@@ -72,11 +78,17 @@ def _md(text) -> str:
     return text
 
 
+def _code(text) -> str:
+    """The same for text shown between backticks, where nothing can be escaped."""
+    return " ".join(str(text).split()).replace("`", "'")
+
+
 def display_path(scan: dict, path: str) -> str:
     """Relative to the scanned directory, or to ~ for installed extensions.
     read_file accepts both forms."""
+    path = intake.show(path)
     if scan["external"]:
-        base = scan["roots"][0]
+        base = intake.show(scan["roots"][0])
         return os.path.relpath(path, base) if path.startswith(base + os.sep) else path
     home = os.path.expanduser("~")
     return "~" + path[len(home):] if path.startswith(home + os.sep) else path
@@ -114,10 +126,12 @@ def markdown(scan: dict) -> str:
             out.extend([f"### {_md(item)}", ""])
             for f in group:
                 where = display_path(scan, f["file"]) + (f":{f['line']}" if f["line"] else "")
-                out.append(f"- {ICONS[f['severity']]} **{f['severity']}** · {f['category']} · `{where}`  ")
+                out.append(f"- {ICONS[f['severity']]} **{f['severity']}** · {_md(f['category'])} · `{_code(where)}`  ")
                 out.append(f"  {_md(f['description'])}  ")
                 if f.get("snippet"):
                     out.append(f"  <code>{_md(f['snippet'])}</code>  ")
+                if f.get("lines"):
+                    out.append(f"  Also on line {', '.join(map(str, f['lines']))}  ")
                 if f.get("reason"):
                     out.append(f"  *Reviewer:* {_md(f['reason'])}  ")
                 if f.get("also_in"):
@@ -137,9 +151,9 @@ def markdown(scan: dict) -> str:
             "Judged harmless in review. Listed so that you can disagree.")
     out.extend(["## Coverage", ""])
     if scan["skipped"]:
-        out += [f"- `{display_path(scan, s['target'])}` — {_md(s['reason'])}" for s in scan["skipped"]]
+        out += [f"- `{_code(display_path(scan, s['target']))}` — {_md(s['reason'])}" for s in scan["skipped"]]
     else:
-        out.append("Every file of a supported type was checked.")
+        out.append("Every file was checked. (Images, fonts, audio, video and PDF are not looked at.)")
     out += ["", "Regexes and an AI reviewer can both miss things. SAFE means nothing was found, "
             "not that nothing is there.", ""]
     return "\n".join(out)
@@ -196,7 +210,7 @@ def write(scan: dict, folder: str) -> dict:
     paths = {}
     for ext, text in texts.items():
         paths[ext] = os.path.join(folder, f"report.{ext}")
-        with open(paths[ext] + ".tmp", "w", encoding="utf-8") as f:
+        with open(paths[ext] + ".tmp", "w", encoding="utf-8", errors="backslashreplace") as f:
             f.write(text)
         os.replace(paths[ext] + ".tmp", paths[ext])
     return paths
