@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Protocol
+- Supports MCP 2026-07-28, in which every request stands on its own. Clients with earlier versions, back to 2024-11-05, work as before.
+- Cancelling a scan stops it, and nothing more is sent for it. Before, it ran to the end and answered anyway.
+
+### Fixed
+- `read_file` needs the `scan_id`. One server process can serve several conversations; it looked in the latest scan of any of them, so a file such as `README.md` could come from another project, and a file read in one conversation counted as read in another.
+
 ### Dependencies
 - Trivy 0.76.2 → 0.77.0.
 

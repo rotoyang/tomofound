@@ -12,7 +12,6 @@ sys.path.insert(0, str(SERVER))
 
 import intake  # noqa: E402
 import scanner  # noqa: E402
-import trivy_server  # noqa: E402
 import trivy_tool  # noqa: E402
 
 
@@ -33,11 +32,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(scanner, "DECISIONS_PATH", str(data / "decisions.json"))
     real_which = shutil.which
     monkeypatch.setattr(shutil, "which", lambda name, **k: real_which(name, **k) if k else None)
-    monkeypatch.setattr(trivy_server, "_contents_read", set())
-    monkeypatch.setattr(trivy_server, "_reading", {})
     monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
-    monkeypatch.setattr(trivy_server, "_open_roots", [])
     assert os.path.expanduser("~") == str(home)
     return home
 
