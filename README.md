@@ -167,7 +167,7 @@ tomofound runs with elevated trust, so every external component and connection i
 | Component | Version | License | Notes |
 |---|---|---|---|
 | Python 3 | ≥ 3.9, yours | [PSF-2.0](https://docs.python.org/3/license.html) | Standard library only. No packages from PyPI. |
-| Trivy | `0.76.2`, pinned as `_TRIVY_PIN` in `server/trivy_tool.py` | [Apache-2.0](https://github.com/aquasecurity/trivy/blob/v0.76.2/LICENSE) | Downloaded to `~/.tomofound/tools/` when there is none on `PATH`, and checked against the SHA-256 upstream publishes. The hash of the unpacked binary is recorded in `trivy.json` beside it and checked before every use; a copy that was altered or is off the pin is replaced. Pinned because Trivy itself shipped a malicious release with matching checksums in March 2026; for the same reason a new release is only taken after 7 days and a review. Its CVE *database* updates by itself. |
+| Trivy | `0.77.0`, pinned as `_TRIVY_PIN` in `server/trivy_tool.py` | [Apache-2.0](https://github.com/aquasecurity/trivy/blob/v0.77.0/LICENSE) | Downloaded to `~/.tomofound/tools/` when there is none on `PATH`, and checked against the SHA-256 upstream publishes. The hash of the unpacked binary is recorded in `trivy.json` beside it and checked before every use; a copy that was altered or is off the pin is replaced. Pinned because Trivy itself shipped a malicious release with matching checksums in March 2026; for the same reason a new release is only taken after 7 days and a review. Its CVE *database* updates by itself. |
 | Agent Threat Rules | `v4.3.1`, pinned as `ATR_PIN` in `scripts/build_atr_rules.py` | [MIT](https://github.com/Agent-Threat-Rule/agent-threat-rules/blob/v4.3.1/LICENSE) | **Shipped with tomofound**: 648 of its 844 rules, converted to `server/atr_rules.json`. The licence was read at that tag (SPDX `MIT`, sha256 `aaf963e7…c92598`) and covers `rules/`, which holds no licence file of its own. The text is kept in `server/atr_rules.LICENSE`. The build stops if either changes. |
 | `git` | any, yours | [GPL-2.0](https://git-scm.com/about/free-and-open-source) | Only to clone a GitHub URL. Run as a separate program. |
 
@@ -177,7 +177,7 @@ For maintainers only, never on a user's machine: `PyYAML >=6,<7` ([MIT](https://
 
 | Address | Why | When |
 |---|---|---|
-| `github.com/aquasecurity/trivy/releases/download/v0.76.2/…`, redirecting to `release-assets.githubusercontent.com` | Trivy and its checksums | Server start or a scan, when there is no usable Trivy |
+| `github.com/aquasecurity/trivy/releases/download/v0.77.0/…`, redirecting to `release-assets.githubusercontent.com` | Trivy and its checksums | Server start or a scan, when there is no usable Trivy |
 | `mirror.gcr.io`, `ghcr.io` | Trivy's CVE database | By Trivy, during a scan that includes dependencies |
 | `github.com/<owner>/<repo>` | `git clone --depth 1` | You asked to scan that repository |
 | `https://<host>/….zip` (or `.mcpb`, `.skill`, `.dxt`, `.plugin`) | The archive | You asked to scan that URL. https only; private, loopback and cloud-metadata addresses are refused, also after a redirect. |
