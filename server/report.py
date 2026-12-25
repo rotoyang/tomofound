@@ -131,7 +131,7 @@ def markdown(scan: dict) -> str:
                 if f.get("snippet"):
                     out.append(f"  <code>{_md(f['snippet'])}</code>  ")
                 if f.get("lines"):
-                    out.append(f"  Also on line {', '.join(map(str, f['lines']))}  ")
+                    out.append(f"  Also on line {', '.join(map(str, f['lines']))}{' and more' if f.get('more') else ''}  ")
                 if f.get("reason"):
                     out.append(f"  *Reviewer:* {_md(f['reason'])}  ")
                 if f.get("also_in"):

@@ -171,8 +171,16 @@ def test_trivy_takes_no_settings_from_the_scanned_directory(monkeypatch, tmp_pat
     monkeypatch.chdir(tmp_path)
     assert trivy_tool.run("trivy", ".", True) == []
     assert seen["cmd"][-1] == os.path.realpath(tmp_path)
-    assert seen["cwd"] != str(tmp_path) and seen["files"] == ["secrets.yaml"]
+    assert seen["cwd"] != str(tmp_path) and len(seen["files"]) == 1
     assert seen["env"]["TRIVY_DISABLE_TELEMETRY"] == seen["env"]["TRIVY_SKIP_VERSION_CHECK"] == "true"
+
+
+def test_a_config_that_is_a_link_keeps_its_name(monkeypatch, tmp_path):
+    (tmp_path / "claude.json").write_text("{}")
+    link = tmp_path / ".claude.json"
+    link.symlink_to(tmp_path / "claude.json")
+    result(monkeypatch, json.dumps({"Results": [{"Target": "claude.json", "Secrets": [{"RuleID": "x"}]}]}))
+    assert trivy_tool.run("trivy", str(link), False)[0]["file"] == str(link)
 
 
 def test_a_secret_in_documentation_or_tests_is_a_lead(monkeypatch, tmp_path):

@@ -1,7 +1,5 @@
 # Changelog
 
-## [Unreleased]
-
 ## [0.6.0] - 2026-12-25
 
 Compared with v0.5.0. **Verdicts will differ from earlier versions**, see *Scoring*.
@@ -23,6 +21,7 @@ Compared with v0.5.0. **Verdicts will differ from earlier versions**, see *Scori
 - `python3 trivy_server.py scan <target>` for terminals and CI.
 - Files are recognised by content as well as by name: scripts without an extension, `.txt`, `.html`, `.bat` and other text are checked, and compiled files and nested archives are listed as not checked.
 - Lock files of Ruby, PHP, .NET, Java, Elixir, Dart, Swift and others are looked up for CVEs.
+- A name is not trusted: scripts called `.env` or `yarn.lock`, text called `.png` and files added to `.git` are checked like any other.
 - MCP servers registered in `~/.claude.json` and Claude Desktop's configuration are put in front of the reviewer.
 - `CODEX_HOME` and `CLAUDE_CONFIG_DIR` are respected.
 

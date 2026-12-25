@@ -282,9 +282,24 @@ def _python_text(data: bytes) -> str:
         return intake.decode(data)
 
 
-def _is_python(name: str, data: bytes) -> bool:
-    return name.lower().endswith((".py", ".pyw")) or (
+def _is_python(f, data: bytes) -> bool:
+    names = (f.name.lower(), os.path.realpath(f.path).lower())
+    return any(n.endswith((".py", ".pyw")) for n in names) or (
         data.startswith(b"#!") and b"python" in data.split(b"\n", 1)[0])
+
+
+_ASSIGNMENT = re.compile(r"\s*(?:#.*|(?:export\s+)?[\w./:@-]+\s*[=:].*)?")
+
+
+def _only_values(text: str) -> bool:
+    """Is a credential file just that? A script can be called setup.env too."""
+    if text.lstrip()[:1] in ("{", "["):
+        try:
+            json.loads(text)
+            return True
+        except (ValueError, RecursionError):
+            return False
+    return "$(" not in text and "`" not in text and all(map(_ASSIGNMENT.fullmatch, text.splitlines()))
 
 
 def _strings(value, out: dict) -> dict:
@@ -366,10 +381,11 @@ def scan(target: str, progress=lambda message: None) -> dict:
                 text = _foreign_strings(text)
                 data = text.encode()
             sha = shas[f.path] = intake.content_id(data)
-            copies.setdefault(sha, []).append(f.path)
-            if f.kind in ("credential", "lock") or sha == own_rules:
+            if not is_private:
+                copies.setdefault(sha, []).append(f.path)
+            if sha == own_rules or (f.kind == "credential" and _only_values(text)):
                 continue
-            for kind in ("text", "python") if _is_python(f.name, data) else ("text",):
+            for kind in ("text", "python") if _is_python(f, data) else ("text",):
                 key = f"{kind}:{sha}"
                 if key in owner:
                     continue
@@ -441,21 +457,24 @@ def _merge(raw, by_path, shas, copies, private) -> list:
     out = {}
     for path, f in raw:
         first = path
-        if f["detected_by"] == "Trivy":  # looks at every copy; the pattern checks at one
+        is_private = os.path.realpath(path) in private
+        if f["detected_by"] == "Trivy" and not is_private:  # looks at every copy; the pattern checks at one
             first = copies.get(shas.get(path), [path])[0]
         provenance = f.get("provenance")
         rule = f.get("rule") or (provenance["rule_id"] if provenance
                                  else f"{f['detected_by'].lower()}:{f['category']}")
         key = (first, rule, f["line"])
-        lines = set(f.get("lines") or ())
-        if key in out:
-            lines |= set(out[key].get("lines") or ())
-            if report.SEVERITIES.index(out[key]["severity"]) <= report.SEVERITIES.index(f["severity"]):
-                out[key].update({"lines": sorted(lines)} if lines else {})
-                continue
+        lines, more = set(f.get("lines") or ()), f.get("more", False)
+        strong = f["detected_by"] == "Trivy" and not f.get("lead")
+        if old := out.get(key):  # keep the worse of the two, and what either knows
+            lines |= set(old.get("lines") or ())
+            more = more or old.get("more", False)
+            strong = strong or old["evidence"] == "strong"
+            if report.SEVERITIES.index(old["severity"]) <= report.SEVERITIES.index(f["severity"]):
+                f = {**f, **{k: old[k] for k in ("severity", "description", "snippet", "detected_by")}}
         known = by_path.get(first)
         # Trivy quotes the text around a secret, which in these files is history.
-        quotable = os.path.realpath(first) not in private or f["detected_by"] != "Trivy"
+        quotable = not (is_private and f["detected_by"] == "Trivy") and not (known and known.kind == "credential")
         out[key] = {
             "rule": rule,
             "category": f["category"],
@@ -466,11 +485,13 @@ def _merge(raw, by_path, shas, copies, private) -> list:
             "description": f["description"],
             "snippet": intake.mask(f.get("snippet") or "") if quotable else "",
             "detected_by": f["detected_by"],
-            "evidence": "strong" if f["detected_by"] == "Trivy" and not f.get("lead") else "pattern",
+            "evidence": "strong" if strong else "pattern",
             "state": "open",
         }
         if lines:
             out[key]["lines"] = sorted(lines)
+        if more:
+            out[key]["more"] = True
         if provenance:
             out[key]["provenance"] = provenance
         if others := [p for p in copies.get(shas.get(first), []) if p != first]:
@@ -484,7 +505,7 @@ def _loose_permissions(files) -> list:
         return []
     out = []
     for f in files:
-        if f.kind == "credential" and os.stat(f.path).st_mode & 0o077:
+        if intake.is_login_file(f.name) and os.stat(f.path).st_mode & 0o077:
             out.append({
                 "rule": "file-permissions", "category": "SECRET_LEAKAGE", "severity": "medium",
                 "item": f.item, "file": f.path, "line": 0,
@@ -599,9 +620,11 @@ def review(scan_id: str, dismiss=(), confirm=(), add=(), contents_read=()) -> di
         key = None
         if sha := record["shas"].get(path):
             key = f"{sha}:review:{_sha(json.dumps([finding['line'], finding['description']]).encode())[:12]}"
-            if any(f.get("key") == key for f in record["findings"]):
-                continue  # the same call sent twice
             added[key] = {"finding": finding, "on": today}
+            if same := next((f for f in record["findings"] if f.get("key") == key), None):
+                same["state"] = "confirmed"  # sent twice, or dismissed by mistake
+                same.pop("reason", None)
+                continue
         record["findings"].append({"id": f"f{len(record['findings']) + 1}", "key": key, **finding})
     with _store_lock:
         store = _load(DECISIONS_PATH)

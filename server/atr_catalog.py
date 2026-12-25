@@ -164,7 +164,7 @@ class Catalog:
                 continue
             hits = []
             for p in patterns:
-                found = [(p, m) for m in islice(self._matches(p, content, lowered), MATCHES_SHOWN)]
+                found = [(p, m) for m in islice(self._matches(p, content, lowered), MATCHES_SHOWN + 1)]
                 if rule["mode"] == "all" and not found:
                     hits = []
                     break
@@ -173,6 +173,8 @@ class Catalog:
                 finding = self._finding(rule, *hits[0], content)
                 lines = {content.count("\n", 0, m.start()) + 1 for _, m in hits} - {finding["line"]}
                 finding["lines"] = sorted(lines)[:MATCHES_SHOWN]
+                # A dismissal must not cover lines nobody was shown.
+                finding["more"] = len(hits) > MATCHES_SHOWN
                 findings.append(finding)
         return findings
 

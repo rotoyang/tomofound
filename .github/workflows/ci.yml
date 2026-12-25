@@ -17,7 +17,8 @@ jobs:
       # users run tomofound, so its result has to be visible on its own.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Ubuntu 24.04: newer images have no Python 3.9.
+        os: [ubuntu-24.04, macos-latest]
         # 3.9 is what macOS ships; the server promises to run on it.
         python-version: ["3.9", "3.11", "3.13"]
     steps:

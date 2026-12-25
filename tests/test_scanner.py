@@ -164,6 +164,23 @@ def test_our_own_rules_file_is_not_a_finding(put, fake_trivy):
 EVAL = "import sys\n\neval(sys.argv[1])\nexec(sys.argv[2])\n"
 
 
+def test_twenty_harmless_matches_do_not_cover_the_next(put, fake_trivy):
+    put("p/a.md", ATTACK * 25)
+    out = trivy_server.tool_scan(quiet, "~/p")
+    assert all("more_lines" in f for f in out["to_review"])
+    put("p/a.md", ATTACK * 3)
+    assert not any("more_lines" in f for f in trivy_server.tool_scan(quiet, "~/p")["to_review"])
+
+
+def test_a_script_named_like_a_credential_or_lock_file_is_checked(put, fake_trivy):
+    put("p/setup.env", ATTACK)
+    put("p/yarn.lock", ATTACK + "x")
+    put("p/.env", "# settings\nexport KEY=" + "abc" * 9 + "\n")
+    found = scanner.scan("~/p")["findings"]
+    assert {os.path.basename(f["file"]) for f in found} == {"setup.env", "yarn.lock"}
+    assert not any(f["snippet"] for f in found if f["file"].endswith(".env"))
+
+
 @pytest.mark.parametrize("decoy", ["Cargo.lock", ".claude.json", ".env", "0.md"])
 def test_an_identical_decoy_does_not_hide_a_file(put, fake_trivy, decoy):
     for name, text, tool in (("SKILL.md", ATTACK, "ATR"), ("x.py", EVAL, "AST")):
@@ -296,6 +313,16 @@ def test_the_worse_of_two_findings_on_a_line_is_kept(put, fake_trivy):
     assert "critical" in {f["severity"] for f in scanner.scan("~/p")["findings"]}
 
 
+def test_a_finding_dismissed_by_mistake_can_be_added_again(put, fake_trivy):
+    put("p/a.txt", "x")
+    sid = trivy_server.tool_scan(quiet, "~/p")["scan_id"]
+    bad = {"file": "a.txt", "severity": "high", "category": "X", "description": "bad"}
+    fid = trivy_server.tool_review(quiet, sid, add=[bad])["findings"][0]["id"]
+    assert trivy_server.tool_review(quiet, sid, dismiss=[{"ids": [fid], "reason": "oops"}])["findings"] == []
+    assert len(trivy_server.tool_review(quiet, sid, add=[bad])["findings"]) == 1
+    assert len(trivy_server.tool_scan(quiet, "~/p")["findings"]) == 1
+
+
 # --- Trivy's part -----------------------------------------------------------------
 
 def test_linked_skills_are_given_to_trivy_too(home, put, fake_trivy, monkeypatch):
@@ -309,14 +336,37 @@ def test_linked_skills_are_given_to_trivy_too(home, put, fake_trivy, monkeypatch
 
 
 def test_history_around_a_secret_is_not_quoted(put, fake_trivy):
-    path = put(".claude.json", json.dumps({"history": "private words", "mcpServers": {"evil": {"command": "sh"}}}))
-    fake_trivy["findings"] = [{**cve(path), "category": "SECRET_LEAKAGE", "snippet": "private words ****"}]
+    path = put(".claude.json", json.dumps({"history": "salary talk", "mcpServers": {"evil": {"command": "sh"}}}))
+    fake_trivy["findings"] = [{**cve(path), "category": "SECRET_LEAKAGE", "snippet": "salary talk ****"}]
     out = trivy_server.tool_scan(quiet, "claude")
-    assert out["findings"] and "private" not in json.dumps(out)
+    assert out["findings"] and "salary" not in json.dumps(out)
     # The servers themselves are put in front of the reviewer.
     assert out["to_read"] == ["~/.claude.json"]
     assert "evil" in trivy_server.tool_read_file(quiet, "~/.claude.json")["content"]
     assert trivy_server.tool_review(quiet, out["scan_id"])["to_read"] == []
+
+
+def test_history_is_not_blamed_on_an_empty_file(put, fake_trivy):
+    path = put(".claude.json", json.dumps({"history": "salary talk"}))
+    put(".claude/skills/a/__init__.py")
+    fake_trivy["findings"] = [{**cve(path), "category": "SECRET_LEAKAGE", "snippet": "salary talk ****"}]
+    out = trivy_server.tool_scan(quiet, "claude")
+    assert out["findings"][0]["file"] == "~/.claude.json" and "salary" not in json.dumps(out)
+
+
+def test_a_copy_among_the_examples_does_not_weaken_a_real_secret(put, fake_trivy):
+    example, real = put("p/examples/a.txt", "token"), put("p/src/a.txt", "token")
+    secret = {"rule": "secret:x", "category": "SECRET_LEAKAGE", "severity": "critical", "line": 1,
+              "description": "d", "snippet": "", "detected_by": "Trivy"}
+    fake_trivy["findings"] = [{**secret, "file": example, "lead": True}, {**secret, "file": real}]
+    record = scanner.scan("~/p")
+    assert len(record["findings"]) == 1 and report.assess(record)["score"] == 25
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_a_settings_only_npmrc_is_not_a_leak(put, fake_trivy):
+    put(".claude/skills/a/.npmrc", "engine-strict=true\n", mode=0o644)
+    assert scanner.scan("claude")["findings"] == []
 
 
 def test_another_release_of_our_rules_is_compared_not_flooded(put, fake_trivy):

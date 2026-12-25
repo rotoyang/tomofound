@@ -54,6 +54,8 @@ def _short(record: dict, f: dict) -> dict:
            "file": report.display_path(record, f["file"]), "line": f["line"], "what": f["description"][:240]}
     if f.get("lines"):
         out["also_on_lines"] = f["lines"]
+    if f.get("more"):
+        out["more_lines"] = "it matches further lines too; read the whole file before dismissing"
     if f["snippet"]:
         out["snippet"] = f["snippet"]
     return out

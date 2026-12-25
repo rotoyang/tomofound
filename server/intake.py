@@ -3,6 +3,7 @@ fetching a repository or archive, and reading files without leaking secrets."""
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import ipaddress
 import json
@@ -41,8 +42,8 @@ ZIP_MEMBER_LIMIT = 10000  # max entries in an archive
 # Claude Desktop extensions, packaged skills and plugins are all zip files.
 ARCHIVE_EXTS = (".zip", ".mcpb", ".dxt", ".skill", ".plugin")
 
-# What Trivy reads for known CVEs. Lock files are generated, so nothing else
-# reads them; manifests also hold scripts and are pattern-checked.
+# What Trivy reads for known CVEs.
+# (All of them are pattern-checked too: a name is no proof of content.)
 LOCKFILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "poetry.lock", "uv.lock",
              "pylock.toml", "Pipfile.lock", "go.sum", "Cargo.lock", "Gemfile.lock", "composer.lock",
              "packages.lock.json", "conan.lock", "mix.lock", "pubspec.lock", "Podfile.lock",
@@ -109,7 +110,8 @@ STANDARD_ROOTS = {
 CLIENT_ALIASES = {"claude": "claude", "codex": "codex", "openai": "codex",
                   "chatgpt": "codex", "gemini": "gemini"}
 # A client's directory can be moved with an environment variable.
-_MOVED_HOMES = {".codex": "CODEX_HOME", ".claude": "CLAUDE_CONFIG_DIR"}
+_MOVED_HOMES = {".codex": "CODEX_HOME", ".claude": "CLAUDE_CONFIG_DIR",
+                ".claude.json": "CLAUDE_CONFIG_DIR"}
 # These hold far more than extension settings (history, project data), so only
 # their MCP server entries are looked at.
 MCP_ONLY = {".claude.json", "claude_desktop_config.json"}
@@ -133,7 +135,9 @@ def standard_roots(clients=STANDARD_ROOTS) -> list:
     out = []
     for parts, depth in (r for c in clients for r in STANDARD_ROOTS[c]):
         moved = os.environ.get(_MOVED_HOMES.get(parts[0], ""))
-        out.append((os.path.join(os.path.abspath(moved), *parts[1:]) if moved else _home_path(*parts), depth))
+        # .claude.json lies beside ~/.claude, but inside a moved directory.
+        inner = parts if parts[0] == ".claude.json" else parts[1:]
+        out.append((os.path.join(os.path.abspath(moved), *inner) if moved else _home_path(*parts), depth))
     return out
 
 
@@ -148,6 +152,7 @@ def _is_safe_root(root: str) -> bool:
     for t in tmp_candidates:
         if os.path.isdir(t):
             bases.add(os.path.realpath(t))
+    bases.update(os.path.realpath(os.environ[v]) for v in _MOVED_HOMES.values() if os.environ.get(v))
     if not any(real_root == b or real_root.startswith(b + os.sep) for b in bases):
         return False
     for sub in _SENSITIVE_HOME_SUBDIRS:
@@ -241,7 +246,11 @@ def _kind_by_content(path: str) -> str:
     if head.startswith(_PROGRAM_MAGIC):
         return "opaque"
     if low.endswith(MEDIA_EXTS):
-        return "media"
+        try:  # text that calls itself an image is checked like any text
+            codecs.getincrementaldecoder("utf-8")().decode(head)
+            return "media" if b"\0" in head or not head else "text"
+        except UnicodeDecodeError:
+            return "media"
     if os.path.basename(low) in (".ds_store", "thumbs.db"):
         return "media"
     if b"\0" in head and head[:2] not in (b"\xff\xfe", b"\xfe\xff"):
@@ -252,13 +261,17 @@ def _kind_by_content(path: str) -> str:
 def collect(target: Target) -> tuple[list, list]:
     """-> ([File], [{target, reason}] for anything left out). Entries marked
     `minor` are expected limits; the rest mean the scan is incomplete."""
-    files, skipped, seen = [], [], set()
+    files, skipped, seen, later = [], [], set(), []
     unread = {"opaque": [], "cache": [], "data": []}
 
     def skip(path, reason, minor=False):
         skipped.append({"target": path, "reason": reason, **({"minor": True} if minor else {})})
 
-    def add(path, item, boundary):
+    def add(path, item, boundary, link=False):
+        if os.path.islink(path) and not link:
+            # After the real files, so that each is known by its own name.
+            later.append(lambda: add(path, item, boundary, link=True))
+            return
         real = os.path.realpath(path)
         # A link may not lead a scan (and its report) into private files.
         if os.path.islink(path) and not (
@@ -269,6 +282,7 @@ def collect(target: Target) -> tuple[list, list]:
             return
         seen.add(real)
         f = File(path, item)
+        f.kind = kind_of(os.path.basename(real)) or f.kind
         try:
             st = os.stat(real)
             if f.kind is None:
@@ -293,12 +307,22 @@ def collect(target: Target) -> tuple[list, list]:
             "checked for known CVEs through the lock file" if locked
             else "no lock file beside them, so not checked for known CVEs either"), minor=not target.cleanup)
 
+    def git_data(root, item_of, boundary):
+        """Git's own files are left out; anything else in there is checked."""
+        for here, _, names in os.walk(root):
+            for name in names:
+                hook = os.path.basename(here) == "hooks" and not name.endswith(".sample")
+                if hook or kind_of(name):
+                    add(os.path.join(here, name), item_of(here), boundary)
+
     def walk(root, item_of, boundary, linked):
         for here, dirs, names in os.walk(root, onerror=lambda e: skip(e.filename, e.strerror or "unreadable")):
             for d in sorted(dirs):
                 path = os.path.join(here, d)
                 if d in SKIP_DIRS:
-                    if d != ".git":
+                    if d == ".git":
+                        git_data(path, item_of, boundary)
+                    else:
                         leave_out(path, names)
                 elif os.path.islink(path) and not (here == root and path in top_links):
                     # os.walk does not enter these. Inside the tree they can
@@ -311,7 +335,7 @@ def collect(target: Target) -> tuple[list, list]:
                         linked.add(real)
                         if SKIP_DIRS.intersection(os.path.relpath(real, boundary).split(os.sep)):
                             target.linked.append(path)
-                        walk(path, item_of, boundary, linked)
+                        later.append(lambda path=path: walk(path, item_of, boundary, linked))
             dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
             for name in sorted(names):
                 path = os.path.join(here, name)
@@ -338,6 +362,8 @@ def collect(target: Target) -> tuple[list, list]:
                     walk(link, lambda path, name=os.path.basename(link): name, os.path.realpath(link), set())
                 else:
                     skip(link, "symbolic link to a location that is off limits")
+    while later:
+        later.pop(0)()
     for kind, reason, minor in (("opaque", "compiled or packed files; their content was not checked", not target.external),
                                 ("cache", "compiled Python, not checked", not target.cleanup),
                                 ("data", "data and style files, not checked", True)):
@@ -361,6 +387,12 @@ def _is_credential_file(path: str) -> bool:
     """True for files whose values must never reach the LLM verbatim."""
     name = os.path.basename(path).lower()
     return name in _CREDENTIAL_NAMES or name == ".env" or name.endswith(".env") or name.startswith(".env.")
+
+
+def is_login_file(name: str) -> bool:
+    """A credential file by purpose. A .npmrc often holds only settings."""
+    name = name.lower()
+    return _is_credential_file(name) and (name in _CREDENTIAL_JSON or ".env" in name)
 
 
 def _redact_json_value(value):

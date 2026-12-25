@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import subprocess
 import tarfile
@@ -349,7 +350,8 @@ def run(trivy: str, root: str, with_vulns: bool, timeout: float = 300) -> list:
     # Trivy reads trivy.yaml, .trivyignore and trivy-secret.yaml from the current
     # directory, which may be the very thing being checked. So it runs in one of ours.
     with tempfile.TemporaryDirectory(prefix="tomofound-trivy-") as cwd:
-        config = os.path.join(cwd, "secrets.yaml")
+        # A random name: Trivy skips scanned files called the same as its config.
+        config = os.path.join(cwd, f"{secrets.token_hex(8)}.yaml")
         with open(config, "w", encoding="utf-8") as f:
             f.write("disable-allow-rules: [" + ", ".join(_QUIET_PLACES) + "]\n")
         cmd = [trivy, "fs", "--scanners", "vuln,secret" if with_vulns else "secret",
@@ -366,11 +368,11 @@ def run(trivy: str, root: str, with_vulns: bool, timeout: float = 300) -> list:
         lines = proc.stderr.strip().splitlines()
         raise RuntimeError(f"Trivy failed: {lines[-1][:200] if lines else 'no message'}")
     findings = normalize_trivy(json.loads(proc.stdout or "{}"))
-    base = root if os.path.isdir(root) else os.path.dirname(root)
     for f in findings:
         if f["category"] == "SECRET_LEAKAGE" and any(re.search(p, "/" + f["file"]) for p in _QUIET_PLACES.values()):
             f["lead"] = True
-        f["file"] = os.path.normpath(os.path.join(base, f["file"]))
+        # `root` may be a link; the finding belongs to the path the scan knows.
+        f["file"] = os.path.normpath(os.path.join(root, f["file"])) if os.path.isdir(root) else root
     return findings
 
 
