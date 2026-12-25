@@ -250,7 +250,8 @@ def _kind_by_content(path: str) -> str:
         return "code"
     if head.startswith(_PROGRAM_MAGIC):
         return "opaque"
-    if low.endswith(MEDIA_EXTS) and (not head or head.startswith(_MEDIA_MAGIC) or head[4:8] == b"ftyp"):
+    if low.endswith(MEDIA_EXTS) and (not head or head.startswith(_MEDIA_MAGIC) or head[34:36] == b"LP"
+                                     or head[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip")):
         try:  # text behind a media signature is still text
             codecs.getincrementaldecoder("utf-8")().decode(head)
             return "media" if b"\0" in head or not head else "text"
@@ -317,7 +318,7 @@ def collect(target: Target) -> tuple[list, list]:
         for here, _, names in os.walk(root):
             top = os.path.relpath(here, root).split(os.sep)[0]
             for name in names:
-                if top == "hooks":
+                if "hooks" in (top, os.path.basename(here)):  # also those of submodules
                     own = name.endswith(".sample")
                 elif top == ".":
                     own = name in _GIT_FILES or name.isupper()  # HEAD, FETCH_HEAD, ...
@@ -411,12 +412,13 @@ _VALUE = re.compile(r"""(?:"[^"`$]*"|'[^']*'|[^\s"'`$;|&<>()]*)(?=\s|$)""")
 
 def _without_value(line: str) -> str:
     # Two simple steps: one regex for all of it could be stalled by a hostile line.
-    name, separator, rest = line.partition("=" if "=" in line else ":")
-    rest = rest.strip()
-    if separator and _NAME.fullmatch(name.strip()) and (value := _VALUE.match(rest)):
-        after = rest[value.end():].strip()
-        if not after or after.startswith("#"):
-            return f"{name}{separator}… {after}"
+    for separator in "=:":
+        name, found, rest = line.partition(separator)
+        rest = rest.strip()
+        if found and _NAME.fullmatch(name.strip()) and (value := _VALUE.match(rest)):
+            after = rest[value.end():].strip()
+            if not after or after.startswith("#"):
+                return f"{name}{separator}… {after}"
     return line
 
 
@@ -426,7 +428,7 @@ def without_values(text: str) -> str:
     called setup.env too."""
     if text.lstrip()[:1] in ("{", "["):
         try:
-            return json.dumps(_redact_json_value(json.loads(text)), ensure_ascii=False, indent=1)
+            return json.dumps(_redact_json_value(json.loads(text)), ensure_ascii=False)
         except (ValueError, RecursionError):
             return text
     return "\n".join(map(_without_value, text.splitlines()))

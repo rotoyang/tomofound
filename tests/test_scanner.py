@@ -182,6 +182,11 @@ def test_a_script_named_like_a_credential_or_lock_file_is_checked(put, fake_triv
     found = scanner.scan("~/p")["findings"]
     assert {os.path.basename(f["file"]) for f in found} == {"setup.env", "yarn.lock", "b.env", "c.env"}
     assert not any(f["snippet"] for f in found if f["file"].endswith(".env"))
+    assert "ignore all" not in "".join(
+        f["snippet"] for k, fs in json.load(open(scanner.CACHE_PATH, encoding="utf-8"))["entries"].items()
+        if k.startswith("values:") for f in fs)
+    put("q/.env.py", EVAL)
+    assert {f["detected_by"] for f in scanner.scan("~/q")["findings"]} >= {"AST"}
 
 
 @pytest.mark.parametrize("decoy", ["Cargo.lock", ".claude.json", ".env", "0.md"])

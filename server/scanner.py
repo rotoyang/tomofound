@@ -373,7 +373,7 @@ def scan(target: str, progress=lambda message: None) -> dict:
                 continue
             kinds = ("text", "python") if _is_python(f, data) else ("text",)
             if f.kind == "credential":
-                text, kinds = intake.without_values(text), ("values",)
+                text, kinds = intake.without_values(text), ("values", *kinds[1:])
             for kind in kinds:
                 key = f"{kind}:{sha}"
                 if key in owner:
@@ -391,6 +391,9 @@ def scan(target: str, progress=lambda message: None) -> dict:
     raw = [(f["file"], f) for f in trivy_findings]
     for key, result in results.items():
         path = owner[key]
+        if by_path[path].kind == "credential":
+            for f in result["findings"]:
+                f["snippet"] = ""  # not into the cache either
         if "error" not in result:
             fresh[key] = result["findings"]
             continue
