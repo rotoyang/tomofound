@@ -8,357 +8,213 @@ We are entering an era where AI assistants do not work alone. They call tools, r
 
 The name carries two meanings at once. *Tomo* (友) is the Japanese word for friend — an ally who walks beside you, watches your back, and tells you the truth. *Found* speaks to discovery and to building something that lasts. Together they describe what this tool aspires to be: not a gatekeeper, but a companion that surveys the landscape with you, flags what it finds, and helps you decide with confidence.
 
-Security has always been a collective endeavor. The threat intelligence here — ATR catalog rules, CVE databases, OSV advisories — exists because countless researchers shared what they discovered. This project exists because contributors gave their time and judgment. Every new threat pattern added, every edge case reported, every idea offered makes the next user a little safer.
+Security has always been a collective endeavor. The threat intelligence here — ATR detection rules, CVE databases, security advisories — exists because countless researchers shared what they discovered. This project exists because contributors gave their time and judgment. Every new threat pattern added, every edge case reported, every idea offered makes the next user a little safer.
 
 If you work with AI tools and care about the people who use them, **you are already part of this**. Open an issue. Propose a rule. Share a finding. The more voices that join, the stronger the signal becomes — and the safer AI becomes for everyone.
 
 ---
 
-Security scanner for AI tool plugins, skills, and connectors.
+Security scanner for AI tool plugins, skills and MCP servers.
 
-Scans extensions installed for Claude Code, Gemini CLI, and Codex CLI for secrets, backdoors, data exfiltration, supply-chain vulnerabilities, prompt injection, MCP tool poisoning, and memory poisoning — before or after installation. Combines Trivy CVE/secret scanning, Python AST + taint-tracking static analysis, and optional LLM semantic review, then emits a 0–100 risk score with an install recommendation.
+It checks what you have installed for Claude, Codex/ChatGPT and Gemini, or something you are about to install, for secrets, backdoors, data exfiltration, known CVEs, prompt injection and tool poisoning. You get a verdict, a 0–100 risk score and a report.
+
+> *Is this safe? https://github.com/someone/some-plugin*
+
+## Install
+
+You need Python 3.9 or newer as `python3`. macOS's own (`xcode-select --install`) is enough. No Python packages are installed.
+
+| You use | Do this |
+|---|---|
+| **Claude Code** 2.1.292+ | `claude plugin install tomofound --marketplace rotoyang/tomofound` |
+| **Codex** (CLI, IDE extension) | `codex plugin marketplace add rotoyang/tomofound`<br>`codex plugin add tomofound@tomofound` |
+| **Claude Desktop** | Download `tomofound.mcpb` from the [latest release](https://github.com/rotoyang/tomofound/releases/latest) and open it |
+| **All of them at once**, or Gemini CLI | `curl -fsSL https://raw.githubusercontent.com/rotoyang/tomofound/main/setup.sh \| bash` |
+
+Then start a new session. The plugin and the `.mcpb` are available from v0.6.0 on.
+
+- `setup.sh` runs on macOS and Linux and sets up only the clients it finds. `--claude`, `--codex` or `--gemini` limits it to one. Windows is not supported yet.
+- Trivy, which does the CVE and stored-secret checks, downloads by itself in the background the first time the server starts (about 50 MB). Its CVE database follows with the first scan that includes dependencies, and takes about 1.9 GB of disk. A `trivy` already on your `PATH` is used instead. Set `TOMOFOUND_NO_DOWNLOADS=1` to prevent the download.
+- **ChatGPT on the web or phone** cannot start a program on your computer, so it cannot run tomofound. Use Codex on your computer instead.
+
+**Update:** `claude plugin update tomofound@tomofound`, `codex plugin marketplace upgrade tomofound`, the new `.mcpb`, or run `setup.sh` again. Rules and code always arrive together; there is nothing else to refresh.
+
+**Uninstall:** remove the plugin or extension in the client, or run `setup.sh` with `--uninstall` (`curl … | bash -s -- --uninstall`), which also deletes `~/.tomofound` with your saved reports.
+
+<details>
+<summary>Coming from v0.5 or older</summary>
+
+- Remove the `security-scan` skill you once dragged into Claude Desktop (**Settings → Customize → Skills**). It is a copy of the old checklist; the server now brings its own instructions.
+- If you registered the server in Claude Code yourself and now use the plugin, drop the old entry: `claude mcp remove tomofound --scope user`.
+- `setup.sh` deletes the old `~/.tomofound/venv` and `~/.tomofound/catalogs`. Reports are kept.
+
+</details>
+
+## Use
+
+Ask in your own words, or call the skill:
+
+| Client | Command |
+|---|---|
+| Claude Code | `/tomofound:security-scan <target>` |
+| Codex | `$security-scan <target>` |
+| Claude Desktop | just ask, or pick **security-scan** from the **+** menu |
+
+| Target | Scans |
+|---|---|
+| *(nothing)* | everything installed for Claude, Codex and Gemini |
+| `claude`, `codex`, `gemini` | one client |
+| `https://github.com/owner/repo` | a repository, before you install it |
+| `~/Downloads/thing` | a folder |
+| `thing.zip`, `.mcpb`, `.skill`, `.dxt`, or an https URL to one | an archive |
+
+From a terminal or in CI, without an AI:
+
+```bash
+python3 ~/.tomofound/server/trivy_server.py scan ./my-plugin
+```
+
+Exit code 0 is SAFE or CAUTION, 1 is HIGH RISK or AVOID, 3 means some matches still need a person or a check did not run.
 
 ## How it works
 
-tomofound is **install once, then use it from Claude, Codex, or Gemini CLI**:
+1. **`scan`** runs every check in one call:
 
-1. Run `setup.sh` one time to install the MCP server and scan-rule prompt.
-2. Add the scan-rule prompt as a **Skill** in Claude Desktop App (one-time drag-and-drop).
-3. From then on, type `/security-scan` in any Claude **chat** to scan — no further setup, no per-scan installation. The installer has already fetched the rule catalog and Trivy, so the first scan is a scan, not a download.
+   | Check | Finds |
+   |---|---|
+   | [Agent Threat Rules](https://github.com/Agent-Threat-Rule/agent-threat-rules) | prompt injection, tool poisoning, exfiltration, credential theft, agent manipulation |
+   | Python data-flow analysis | untrusted input reaching `eval`, a shell, SQL, LDAP or a request URL; unsafe deserialisation |
+   | [Trivy](https://github.com/aquasecurity/trivy) | dependencies with known CVEs, credentials stored in plain text |
+   | File permissions | credential files other accounts can read |
 
-## Requirements
+2. **Your AI reviews.** A document *about* an attack matches the same pattern as the attack itself, so pattern matches are leads: they do not count toward the score until reviewed. For something not yet installed, it also reads the files an assistant would obey (skills, hooks, manifests, install scripts).
+3. **`review`** records the decisions and gives the verdict. A dismissal needs a reason and is printed in the report. Decisions, and problems found by reading, are remembered while the file stays byte-for-byte the same. Something not yet installed is not SAFE until its key files have been read.
 
-- macOS
-- [Claude desktop app](https://claude.ai/download) (for Claude usage)
-- Codex (for Codex usage)
-- [Gemini CLI](https://github.com/google-gemini/gemini-cli) (for Gemini CLI usage)
-- Python 3 (preinstalled on macOS)
-- `git` on PATH (only needed when you pass a `https://github.com/...` URL)
-
-## Installation (one-time)
-
-### Step 1 — Run the installer
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/rotoyang/tomofound/main/setup.sh | bash
-```
-
-By default this configures Claude, Codex, and Gemini CLI.
-
-The one-liner fetches `setup.sh` from `main`, but **the installer itself pulls the server and skill from a pinned release tag**, not from the branch. tomofound pins Trivy, the ATR catalog and the mcp SDK for exactly this reason; serving its own source off a moving branch while making that argument about everyone else's would not hold up. A commit merged to `main` does not reach new installs until a release bumps the pin. The installer prints which tag it is using.
-
-To install unreleased code deliberately:
-
-```bash
-TOMOFOUND_REF=main bash -c "$(curl -fsSL https://raw.githubusercontent.com/rotoyang/tomofound/main/setup.sh)"
-```
-
-It says so on the way past. Note this narrows the trusted window rather than closing it — `setup.sh` is still read from `main`, since a `curl | bash` URL has to point somewhere. That file is ~250 lines and is the one piece a wary user can realistically read before piping it to a shell; the ~2,500 lines of server code it installs are now pinned.
-
-```bash
-# Claude only
-curl -fsSL https://raw.githubusercontent.com/rotoyang/tomofound/main/setup.sh | bash -s -- --claude
-
-# Codex only
-curl -fsSL https://raw.githubusercontent.com/rotoyang/tomofound/main/setup.sh | bash -s -- --codex
-
-# Gemini CLI only
-curl -fsSL https://raw.githubusercontent.com/rotoyang/tomofound/main/setup.sh | bash -s -- --gemini
-```
-
-### Step 2 — Register the skill in Claude Desktop App
-
-1. Open Claude Desktop App.
-2. Open **Settings → Customize → Skills**.
-3. Drag `~/.tomofound/skills/security-scan/security-scan.md` into the Skills list.
-4. Quit Claude fully (**Cmd-Q**) and reopen it.
-5. Verify: type `/` in any **chat** — `/security-scan` should appear in the slash menu.
-
-> Claude Desktop copies the file when you add it, so this registration is a **snapshot**. Upgrading tomofound later refreshes the file on disk but not Claude's copy — you'll need to re-add it. See [Updating](#2-updating-the-skill-inside-claude-desktop-manual).
-
-### Step 2 (Codex) — Restart Codex
-
-Restart Codex or open a new thread. The `security-scan` skill should be available and the `tomofound` MCP tools should load.
-
-### Step 2 (Gemini CLI) — Restart Gemini CLI
-
-Restart Gemini CLI or open a new session. The `security-scan` skill is installed to `~/.gemini/skills/security-scan/SKILL.md` and should be available for invocation.
-
-### What the installer does
-
-1. Copies the MCP server (`trivy_server.py`) and the scan-rule prompt (`security-scan.md`) into `~/.tomofound/`
-2. Builds the Python virtualenv at `~/.tomofound/venv/` and installs the pinned dependencies
-3. Downloads the pinned ATR rule catalog (~28 MB) into `~/.tomofound/catalogs/atr/`
-4. Downloads and SHA-256-verifies the pinned Trivy binary (~48 MB archive) into `~/.tomofound/tools/`
-5. Registers the `tomofound` MCP server in `~/Library/Application Support/Claude/claude_desktop_config.json`
-6. Installs the Codex skill wrapper into `~/.codex/skills/security-scan/SKILL.md`
-7. Registers the `tomofound` MCP server in `~/.codex/config.toml`
-8. Installs the Gemini CLI skill wrapper into `~/.gemini/skills/security-scan/SKILL.md`
-
-Steps 2–4 print progress as they go and are **not fatal**: if a download fails the installer says so and finishes, and the scanner runs with reduced coverage until you fetch them later. Skip them entirely with `--no-downloads` on a metered or air-gapped machine.
-
-Doing this work in the installer is deliberate. The alternative — building the venv on Claude Desktop's first server start and fetching Trivy inside a scan — puts long operations behind deadlines nobody controls, which is how a scan ends up quietly matching an eleven-release-old catalog, or a Trivy install times out and caches nothing.
-
-After this, you can forget about installation — just use `/security-scan` in Claude chat, the `security-scan` skill in Codex, or the `security-scan` skill in Gemini CLI.
-
-### Updating
-
-Three things update on **different schedules**, and the installer only handles the first. Skipping the other two is the most common reason a scan silently runs old code or old rules.
-
-| What | How it updates | Automatic? |
+| Verdict | Score | Meaning |
 |---|---|---|
-| tomofound itself (server, prompt source, MCP registration) | re-run the installer | yes, on re-run |
-| The skill **registered inside Claude Desktop** | re-add it by hand — see below | **no** |
-| The ATR rule catalog | `atr_update` from your assistant | **no, never** |
+| ✅ SAFE | 0 | nothing found that needs action |
+| ⏳ INCOMPLETE | 0 | nothing found, but a check could not run |
+| 🔍 NEEDS REVIEW | 0–15 | leads or key files nobody has looked at |
+| 🔵 CAUTION | 1–15 | look at the findings first |
+| ⚠️ HIGH RISK | 16–50 | fix or remove the flagged items |
+| 🚫 AVOID | 51–100 | do not install, or uninstall |
 
-#### 1. tomofound itself
+A finding adds 25 (critical), 10 (high), 3 (medium) or 1 (low). Known CVEs add at most 50 together: an old dependency is a reason to upgrade, not proof of malice. A confirmed critical finding is always AVOID.
 
-Re-run the same `curl | bash` command. Installation is **idempotent** — re-running is always safe. At the start the installer prints a summary of what it found at `~/.tomofound/` and what it will touch:
+Reports go to `~/.tomofound/reports/<scan>/` as `report.md`, `report.json` and `report.sarif` (SARIF 2.1.0, for GitHub code scanning and similar).
 
-- **Refreshed:** server Python modules, the security-scan prompt **at `~/.tomofound/skills/`**, the MCP-server registration in Claude / Codex configs.
-- **Preserved:** the venv (its `_DEPS_VERSION` marker auto-refreshes deps on the next server start if anything changed), cached ATR catalogs, the Trivy binary, and your historical scan reports under `~/.tomofound/reports/`.
-- **Reported as orphans:** any `*.py` in `~/.tomofound/server/` that this version no longer ships. The installer doesn't delete them — you decide.
+### Speed
 
-#### 2. Updating the skill inside Claude Desktop (manual)
+Same 750 real files (5.8 MB of vendor skills and plugins), same upstream rules release, 4 cores:
 
-When you drag `security-scan.md` into **Settings → Customize → Skills**, Claude Desktop takes **its own copy**. The installer cannot reach that copy, so refreshing `~/.tomofound/skills/` changes nothing about what Claude actually runs. Your registered skill keeps working — at whatever version you first added.
+| | Old engine, run to the end | Now |
+|---|---|---|
+| First scan | 467 s, rules only | 2.5 s, every check |
+| Scanning again | – | 0.4 s |
+| Matches on these harmless files | 946 | 128, shown as 87 because identical files are merged |
 
-To pick up a new version:
+In practice v0.5 stopped after 30 seconds, so on a tree this size it never saw most files. About 50× comes from the matcher and 4× from using all cores. Each of the 2,408 patterns now comes with the literal text a match must contain, and only patterns whose text is present are run. Results are the same as running all of them; the build and the tests compare the two.
 
-1. Re-run the installer (step 1) so `~/.tomofound/skills/security-scan/security-scan.md` is current.
-2. Open **Settings → Customize → Skills**, remove the existing `security-scan` entry, and drag the refreshed file back in.
-3. Quit Claude fully (**Cmd-Q**) and reopen it.
+### What is left out
 
-Codex and Gemini CLI read their skill files from disk each session, so for those the installer alone is enough — restart the client and you're current.
+Of the 844 upstream rules, 196 are not used, because they cannot help here:
 
-If you only need the checklist and not the slash command, `/tomofound__security_scan` comes from the MCP server directly and is always at the installed version, no re-registration involved.
+| Rules | Why |
+|---|---|
+| 182 | look at things that exist only while an agent runs |
+| 8 | do not match upstream's own example of what they should catch |
+| 4 | retired upstream, or depend on a condition a file cannot meet |
+| 2 | consist of one pattern that matches ordinary documentation |
 
-#### 3. Updating the ATR rule catalog (manual, on purpose)
+Another 12 such patterns were taken out of 5 rules that stay: the words "bash" and "delete", "Claude can", and so on. They matched up to 378 of 605 harmless files. The price is known: of upstream's 39 attack samples for these 7 rules, 30 are still caught. Each pattern is listed with its measurement in `scripts/build_atr_rules.py`.
 
-The catalog is **never** fetched automatically. It is the one part of tomofound that reaches the network on your behalf during normal use, so it only moves when you ask:
+### Limits
 
-```
-Call the atr_update MCP tool          (or just ask: "run atr_update")
-```
+- Regexes and AI reviewers both miss things. SAFE means nothing was found, not that nothing is there.
+- `node_modules` and virtual environments are not read, only checked for known CVEs through a lock file. When a repository or archive ships them, the verdict is at best INCOMPLETE.
+- Compiled programs and nested archives cannot be checked; they are listed as a gap. Images, fonts, audio, video and PDF are not looked at, nor are `.csv`, `.xsd` and `.css`.
+- Secrets in documentation, tests and examples are often samples, so they are leads to review, not findings.
+- Without a lock file or pinned versions, dependencies cannot be matched to CVEs.
+- Files over 8 MB are listed in the report as not checked.
 
-Ask your assistant to run it, or invoke the tool directly. It downloads the pinned ATR release, re-verifies the upstream LICENSE is still MIT before trusting the tarball, and re-parses every rule into `~/.tomofound/catalogs/atr/`.
+### Privacy
 
-**Re-running the installer does not do this.** Upgrading tomofound changes which ATR version is *pinned*; it does not touch the catalog already on disk. Until you run `atr_update`, scans keep matching the rules you downloaded last time — potentially many releases and hundreds of rules behind.
-
-The report header calls this out rather than showing a green tick for a stale catalog:
-
-```
-⚠️ Agent Threat Rules (ATR) v3.5.0 (244 rules) — STALE: this build pins
-   v3.5.11; run atr_update before trusting these results
-```
-
-Check the current state any time with the `atr_status` tool, or `catalogs_status` for ATR, OSV and Trivy together. Trivy is flagged the same way if the binary on your machine is off the pinned version — it is reused as-is once installed, including a `brew install trivy` of your own.
-
-If you want a genuinely fresh install (e.g. clearing reports), use `--clean`:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/rotoyang/tomofound/main/setup.sh | bash -s -- --clean
-```
-
-`--clean` wipes the entire `~/.tomofound/` directory after a 5-second confirm window. The MCP server registration in `claude_desktop_config.json` / `~/.codex/config.toml` is re-written either way.
+Scans run on your computer. The AI you use sees file contents only through `read_file`, which opens files from the current scan or an extension directory and withholds the values in credential files (`.env`, `auth.json`, `oauth_creds.json`, `credentials.json`, `.credentials.json`, `.npmrc` and similar). `~/.ssh`, `~/.aws` and similar directories are never opened. Of `~/.claude.json` and Claude Desktop's configuration only the MCP server entries are used, without their environment and header values. Trivy, on your computer, also checks these files for stored secrets; the report then gives the kind and line, not the text around it.
 
 ## Troubleshooting
 
-### MCP server won't start / dies immediately
+| Problem | Do this |
+|---|---|
+| The tools do not appear | `python3 --version` must say 3.9 or newer. Quit Claude Desktop completely (Cmd-Q) and reopen it. |
+| "Trivy is still downloading" | Scan again in a minute; an interrupted download resumes. To see progress: `python3 ~/.tomofound/server/trivy_server.py install-trivy` |
+| "SHA-256 MISMATCH" | Something between you and GitHub changes downloads, often a company proxy. tomofound will not run an unverified binary. Install Trivy another way and put it on `PATH`. |
+| A file "was stopped after 20s" | Its content makes pattern matching extremely slow. That can be deliberate; look at the file. |
 
-- Verify Python 3.10+: `~/.tomofound/venv/bin/python --version`
-- Check the MCP SDK is installed: `~/.tomofound/venv/bin/pip list | grep -i mcp`
-- Re-run `setup.sh` to refresh server files and let the bootstrap reinstall dependencies on next start.
+## Contributing
 
-### Trivy download fails / times out
+`python -m pytest tests/` needs only `pytest`. `CLAUDE.md` holds the rules for dependencies and releases.
 
-The Trivy archive is **~48 MB** (it expands to a ~165 MB binary). A scan will fetch it automatically, but only within a short budget — long enough on a fast link, and deliberately not long enough to hold the request open past your client's timeout. If it doesn't finish, the scan reports `trivy_unavailable` and continues without CVE/secret coverage rather than hanging.
-
-- **Install it once, on purpose:** ask your assistant to run the `install_trivy` tool. Same download, same SHA-256 verification, but as its own call with the full budget instead of a scan waiting on it. Then rescan.
-- Check network connectivity and proxy settings — the fetch goes to `github.com`.
-- Or install Trivy yourself (`brew install trivy`, or download from [GitHub releases](https://github.com/aquasecurity/trivy/releases)) and put it on `PATH`. tomofound uses an install you manage as-is; see the off-pin note under [Updating](#updating).
-- If the SHA-256 verification fails, retry; persistent failures suggest a network integrity issue (transparent proxy, captive portal). tomofound refuses to install an unverified binary and falls back to LLM-only rather than run it.
-
-Trivy is optional throughout. Without it you lose the CVE and secret passes; ATR, the Python AST/taint analysis, and LLM review all still run.
-
-### ATR catalog not downloading
-
-- Confirm you can reach `github.com` (the catalog is fetched from the Agent-Threat-Rule repo).
-- Manually trigger a refresh by invoking the `atr_update` MCP tool.
-- Check available disk space in `~/.tomofound/` — the catalog needs a few MB.
-
-### Scan hangs or takes too long
-
-- Pass `time_budget_seconds` to `atr_scan_path` to cap scan time (e.g. 60 seconds).
-- Scan individual plugin directories rather than an entire `~/.claude/` tree at once.
-- If a scan returns `budget_exceeded`, re-invoke on a narrower path.
-
-### "No findings" but expected results
-
-- Check the ATR catalog is installed by invoking the `atr_status` tool — if the catalog is missing, run `atr_update` first.
-- **Check it isn't stale.** `atr_status` reports the cached version; if it differs from the pinned one the header shows `STALE` and the scan is matching whatever you downloaded last time. Run `atr_update`. See [Updating](#3-updating-the-atr-rule-catalog-manual-on-purpose).
-- Verify the target path exists and contains scannable files by running the `discover_targets` tool.
-- Ensure extensions are installed in their standard locations (`~/.claude/`, `~/.codex/`, `~/.gemini/`).
-
-### I upgraded tomofound but nothing changed
-
-Three things update separately — see [Updating](#updating). In order of how often it catches people:
-
-- **The skill in Claude Desktop keeps its own copy.** Re-running the installer refreshes `~/.tomofound/skills/` but not what Claude runs. Remove and re-add the skill under **Settings → Customize → Skills**, then Cmd-Q and reopen. Codex and Gemini CLI don't have this problem — they read from disk each session.
-- **The ATR catalog never auto-updates.** A new tomofound version changes which ATR release is *pinned*; the rules on disk stay put until you run `atr_update`.
-- **Trivy is reused once installed.** A binary already on `PATH` or in `~/.tomofound/tools/` is used as-is even if this build pins a newer one. The report flags it; delete the binary to let tomofound install the pinned build.
-
-### `/security-scan` says "unknown skill"
-
-The registered skill predates the fix that aligned its declared name with its directory. Re-add it (see above). `/tomofound__security_scan` works meanwhile — that name comes from the MCP server and never changed.
-
-### setup.sh errors
-
-- **"Not macOS"**: tomofound currently supports macOS only; Linux support is planned.
-- **Permission denied**: check ownership of `~/.tomofound/` (`ls -la ~/.tomofound`).
-- For a clean slate, re-run setup.sh with `--clean` to wipe and recreate the installation directory.
-
-### Uninstall
-
-```bash
-# Remove server, reports, and auto-installed Trivy binary
-rm -rf ~/.tomofound
-```
-
-Then:
-
-1. In Claude Desktop App, open **Settings → Customize → Skills** and remove `security-scan`.
-2. Remove the `"tomofound"` key under `mcpServers` in `~/Library/Application Support/Claude/claude_desktop_config.json` (edit by hand — the file holds other Claude preferences too).
-
-## Usage
-
-Once installed, the scan entry point is always available. No need to re-run `setup.sh` between scans. Use Claude Desktop App **chat** (not Cowork) for the most reliable experience.
-
-### Claude (chat)
-
-Type `/security-scan` in any Claude chat window, then follow it with a target:
-
-```
-# Scan everything installed on this Mac
-/security-scan
-
-# Scan only Claude Code plugins / skills / agents / commands
-/security-scan --target claude
-
-# Scan only Gemini CLI config + extensions
-/security-scan --target gemini
-
-# Scan only Codex CLI config + prompts
-/security-scan --target openai
-
-# Pre-install — scan a local directory
-/security-scan ~/Downloads/plugin-dir/
-
-# Pre-install — scan a public GitHub repo
-/security-scan https://github.com/user/plugin
-
-# Pre-install — scan a .zip archive (local path or https URL)
-/security-scan ~/Downloads/plugin.zip
-/security-scan https://example.com/plugin.zip
-```
-
-### Codex
-
-Invoke the `security-scan` skill when asking Codex to audit installed extensions, a local path, a `.zip` archive, or a public GitHub repository. Codex uses the same Tomofound MCP server and writes reports to the same `~/.tomofound/reports/` directory.
-
-### Gemini CLI
-
-Invoke the `security-scan` skill when asking Gemini CLI to audit installed extensions, a local path, a `.zip` archive, or a public GitHub repository. Gemini CLI uses the same Tomofound MCP server and writes reports to the same `~/.tomofound/reports/` directory.
-
-## What it scans
-
-| Item | Method | Detects |
-|------|--------|---------|
-| Plugins & connectors (`.ts` `.js` `.py` `.go` `.rs` `.sh`) | Trivy + AST/taint + LLM | Secrets, backdoors, data exfiltration, CVEs, supply-chain issues, MCP tool poisoning |
-| Skills, agents, prompts (`.md`, `AGENTS.md`) | LLM | Prompt injection, behaviour override, memory poisoning, system prompt leakage, social engineering |
-| MCP configs (`.mcp.json`, inline `mcpServers`) | LLM | Malicious launch commands, suspicious URLs, hardcoded credentials |
-| Config files (`settings.json`, `oauth_creds.json`, `auth.json`, `config.toml`) | LLM | Plaintext credentials, overly permissive settings |
-
-Python sources additionally get **AST analysis** (catches `eval` / `exec` / `pickle.loads` / `subprocess(shell=True)` / obfuscated dynamic dispatch) and **taint tracking** (flags untrusted input — env vars, `sys.argv`, `input()`, network responses, MCP handler arguments — flowing into a code-execution or shell sink).
-
-Trivy is auto-installed to `~/.tomofound/tools/trivy` on first scan if it isn't already on `PATH`.
-
-## Risk score
-
-Each scan produces a 0–100 risk score (severity-weighted across all findings) and an install recommendation:
-
-| Score | Recommendation |
-|-------|----------------|
-| 0 | ✅ Safe |
-| 1–15 | 🔵 Caution |
-| 16–50 | ⚠️ High Risk |
-| 51–100 | 🚫 Avoid |
-
-## How rules work
-
-Detection rules live in `skills/security-scan/security-scan.md` (installed locally to `~/.tomofound/skills/security-scan/security-scan.md`). The MCP server loads this file at startup and serves it as the Claude `/security-scan` prompt. Codex uses `integrations/codex/skills/security-scan/SKILL.md` and Gemini CLI uses `integrations/gemini/skills/security-scan/SKILL.md` as lightweight skill wrappers around the same MCP tools. To add a shared scan rule, edit the Claude prompt and the Codex/Gemini wrappers as needed, then re-run the installer.
-
-## Reports
-
-Each scan writes three files under `~/.tomofound/reports/`, sharing a `YYYY-MM-DD-HH-MM` timestamp:
-
-| File | Format | Use |
-|------|--------|-----|
-| `*.md` | Markdown | Human-readable report (primary) |
-| `*.json` | JSON | Structured raw findings, score, and counts |
-| `*.sarif` | SARIF 2.1.0 | CI/CD upload (GitHub code scanning, Azure DevOps, GitLab) — Trivy CVEs, secrets, and misconfigurations are normalised into the same finding shape as AST / taint / LLM findings, so every result has a rule ID and file location |
+- **Report a false positive** with the rule ID. A pattern that matches harmless files goes into `NOISY_PATTERNS` in `scripts/build_atr_rules.py`, with the measurement.
+- **Update the rules**: change `ATR_PIN` there, run the script and review the diff (one rule per line).
+- **Release**: `python scripts/release.py X.Y.Z`, merge, then publish a GitHub release `vX.Y.Z` on the merge commit. A workflow checks the versions and attaches `tomofound.mcpb`.
 
 ## Supply chain
 
-tomofound is itself a piece of software you run with elevated trust, so we list every external dependency and outbound network call it makes. **Source changes that touch this list MUST update the tables below in the same PR** (the repo-root `CLAUDE.md` enforces this for AI-assisted contributions).
+tomofound runs with elevated trust, so every external component and connection is listed here. A change that touches this list must update it in the same PR.
 
 ### Runtime dependencies
 
-| Component | Version | License | Source | Notes |
-|-----------|---------|---------|--------|-------|
-| Python `mcp` SDK | `1.28.1` (exact pin) | [MIT](https://github.com/modelcontextprotocol/python-sdk/blob/main/LICENSE) | https://pypi.org/project/mcp/ | Installed into `~/.tomofound/venv` on first server start by `_bootstrap()` (see `server/trivy_server.py`). Bump the `_PIP_DEPS` list + this table together. |
-| Python `PyYAML` | `>=6.0,<7` | [MIT](https://github.com/yaml/pyyaml/blob/main/LICENSE) | https://pypi.org/project/PyYAML/ | Installed alongside `mcp` by `_bootstrap()`. Parses the Agent Threat Rules YAML catalog. |
-| Trivy CLI | `0.72.0` (pinned in `server/trivy_server.py:_TRIVY_PIN`) | [Apache-2.0](https://github.com/aquasecurity/trivy/blob/main/LICENSE) | https://github.com/aquasecurity/trivy | Downloaded on first scan from the pinned release tag, verified against Trivy's published sha256 checksums, then cached at `~/.tomofound/tools/trivy`. **Deliberately pinned, not floating-latest**: Trivy's March 2026 supply-chain incident shipped a malicious release with matching checksums — a floating `releases/latest` install cannot survive that attack. Bumping the pin is an explicit, reviewed change. Trivy's CVE *database* still auto-updates independently of the binary version. |
-| OSV vulnerability API | API v1 (live) | [Apache-2.0](https://github.com/google/osv.dev/blob/master/LICENSE) (engine); upstream advisory licenses for individual entries | https://osv.dev | Queried by the `check_osv` MCP tool as a fallback when Trivy has no dependency manifest. Findings cite the OSV advisory ID. |
-| Agent Threat Rules (ATR) catalog | `v3.5.11` (pinned in `server/atr_catalog.py:ATR_PIN`) | [MIT](https://github.com/Agent-Threat-Rule/agent-threat-rules/blob/v3.5.11/LICENSE) | https://github.com/Agent-Threat-Rule/agent-threat-rules | Source tarball downloaded by the user-initiated `atr_update` MCP tool, then cached at `~/.tomofound/catalogs/atr/` (rules + LICENSE retained per MIT). Never auto-updated; `atr_update` re-verifies the upstream LICENSE is still MIT before trusting a new tarball. We use ATR as a regex pre-filter — findings cite rule IDs (`ATR-YYYY-NNNNN`) and upstream references (OWASP Agentic / MITRE ATLAS / CVE). |
-| host Python 3 | `≥3.9` | [PSF License](https://docs.python.org/3/license.html) | macOS system | Required for the bootstrap venv. Preinstalled on macOS. |
-| host `git` | any recent | [GPL-2.0](https://git-scm.com/about/free-and-open-source) | macOS system | Required only when scanning a `https://github.com/...` URL via `clone_repo`. Used as a CLI subprocess; we do not link git as a library. |
-| Python stdlib | ships with host Python | [PSF License](https://docs.python.org/3/license.html) | https://docs.python.org/3/library/ | `ast`, `ipaddress`, `socket`, `subprocess`, `tarfile`, `tempfile`, `urllib`, `zipfile`, etc. |
+| Component | Version | License | Notes |
+|---|---|---|---|
+| Python 3 | ≥ 3.9, yours | [PSF-2.0](https://docs.python.org/3/license.html) | Standard library only. No packages from PyPI. |
+| Trivy | `0.76.2`, pinned as `_TRIVY_PIN` in `server/trivy_tool.py` | [Apache-2.0](https://github.com/aquasecurity/trivy/blob/v0.76.2/LICENSE) | Downloaded to `~/.tomofound/tools/` when there is none on `PATH`, and checked against the SHA-256 upstream publishes. The hash of the unpacked binary is recorded in `trivy.json` beside it and checked before every use; a copy that was altered or is off the pin is replaced. Pinned because Trivy itself shipped a malicious release with matching checksums in March 2026. Its CVE *database* updates by itself. |
+| Agent Threat Rules | `v4.3.1`, pinned as `ATR_PIN` in `scripts/build_atr_rules.py` | [MIT](https://github.com/Agent-Threat-Rule/agent-threat-rules/blob/v4.3.1/LICENSE) | **Shipped with tomofound**: 648 of its 844 rules, converted to `server/atr_rules.json`. The licence was read at that tag (SPDX `MIT`, sha256 `aaf963e7…c92598`) and covers `rules/`, which holds no licence file of its own. The text is kept in `server/atr_rules.LICENSE`. The build stops if either changes. |
+| `git` | any, yours | [GPL-2.0](https://git-scm.com/about/free-and-open-source) | Only to clone a GitHub URL. Run as a separate program. |
+
+For maintainers only, never on a user's machine: `PyYAML >=6,<7` ([MIT](https://github.com/yaml/pyyaml/blob/main/LICENSE)) reads the upstream rules during a build, and `pytest` ([MIT](https://github.com/pytest-dev/pytest/blob/main/LICENSE)) runs the tests.
 
 ### Outbound network calls
 
-| URL pattern | Purpose | Who triggers it |
-|-------------|---------|-----------------|
-| `https://github.com/aquasecurity/trivy/releases/download/v0.72.0/...` | Download the pinned Trivy binary + its published checksums | First scan, when Trivy isn't on `PATH` |
-| `https://api.osv.dev/v1/query` | OSV vulnerability lookup (Level-4 fallback when Trivy has no dependency manifest) | The `check_osv` MCP tool |
-| `https://github.com/<owner>/<repo>(.git)` | `git clone --depth 1` for pre-install scan of a GitHub URL | The `clone_repo` MCP tool |
-| `https://<host>/<path>.zip` | Download a `.zip` for pre-install scan | The `extract_zip` MCP tool — **https only**, refuses private / loopback / link-local / cloud-metadata hosts, re-validates every redirect target |
-| `https://raw.githubusercontent.com/rotoyang/tomofound/<release tag>/...` | Installer fetches the server + skill at the pinned tag (`TOMOFOUND_REF`, default the current release; a missing tag fails loudly rather than falling back to `main`) | `setup.sh` only |
-| `https://raw.githubusercontent.com/Agent-Threat-Rule/agent-threat-rules/v3.5.11/LICENSE` | Re-verify ATR upstream license before trusting a catalog refresh | The `atr_update` MCP tool |
-| `https://github.com/Agent-Threat-Rule/agent-threat-rules/archive/refs/tags/v3.5.11.tar.gz` | Download the pinned ATR source tarball | The `atr_update` MCP tool — user-initiated only, never auto-run |
-| `https://api.github.com/repos/Agent-Threat-Rule/agent-threat-rules/releases/latest` | Report whether a newer ATR release exists than our pin (never downloads) | The `catalogs_status` MCP tool — only when called with `check_upstream: true`; local-only by default |
+| Address | Why | When |
+|---|---|---|
+| `github.com/aquasecurity/trivy/releases/download/v0.76.2/…`, redirecting to `release-assets.githubusercontent.com` | Trivy and its checksums | Server start or a scan, when there is no usable Trivy |
+| `mirror.gcr.io`, `ghcr.io` | Trivy's CVE database | By Trivy, during a scan that includes dependencies |
+| `github.com/<owner>/<repo>` | `git clone --depth 1` | You asked to scan that repository |
+| `https://<host>/….zip` (or `.mcpb`, `.skill`, `.dxt`, `.plugin`) | The archive | You asked to scan that URL. https only; private, loopback and cloud-metadata addresses are refused, also after a redirect. |
+| `github.com/rotoyang/tomofound/archive/<tag>.tar.gz`, redirecting to `codeload.github.com` | tomofound itself, at a release tag | `setup.sh` |
+| `github.com/rotoyang/tomofound` at the release tag | tomofound itself | By Claude Code or Codex, when you install or update the plugin |
+| `github.com/Agent-Threat-Rule/agent-threat-rules/archive/refs/tags/v4.3.1.tar.gz` | The rules | Maintainers and CI, building `atr_rules.json`. Never on a user's machine. |
+
+Nothing is ever sent about you, your files or your results. There is no tomofound server: scans use your computer and your own AI subscription. Trivy's usage reporting and version check (`check.trivy.dev`) are switched off. `network.hosts` in `.claude-plugin/plugin.json` repeats the hosts for Claude Code, as information; Claude Code does not enforce the list.
+
+### Files written
+
+- `~/.cache/trivy` (macOS: `~/Library/Caches/trivy`), by Trivy: its CVE database, about 1.9 GB unpacked, fetched the first time a scan includes dependencies.
+- `~/.tomofound/`: the server (`setup.sh` only), Trivy, reports, `cache.json` (results by content hash), `decisions.json` (what reviews decided and found), and repositories being scanned, deleted after the review or after a day.
+- By `setup.sh`, for the clients it finds: the `tomofound` entry in `claude_desktop_config.json`, `~/.codex/config.toml` and `~/.gemini/settings.json`, and the skill in `~/.codex/skills/security-scan/` and `~/.gemini/skills/security-scan/`. A configuration it cannot parse is left alone.
 
 ### Repository assets
 
-| Asset | Source | Notes |
-|-------|--------|-------|
-| `server/trivy_server.py` | This repo | The MCP server itself |
-| `server/python_analyzer.py` | This repo | AST + taint static analysis |
-| `skills/security-scan/security-scan.md` | This repo | Detection rules loaded as an MCP prompt |
-| `integrations/codex/skills/security-scan/SKILL.md` | This repo | Codex-side wrapper around the same MCP tools |
-| `integrations/gemini/skills/security-scan/SKILL.md` | This repo | Gemini CLI-side wrapper around the same MCP tools |
-| `setup.sh` | This repo | One-shot installer |
-
-No third-party Python wheels are vendored, no binary blobs ship in the repo, and the installer touches only `~/.tomofound/`, `~/Library/Application Support/Claude/claude_desktop_config.json`, (if Codex is selected) `~/.codex/config.toml` + `~/.codex/skills/security-scan/`, and (if Gemini is selected) `~/.gemini/skills/security-scan/`.
+| Asset | What it is |
+|---|---|
+| `server/trivy_server.py` | Entry point: the three tools, the prompt, the command line |
+| `server/mcp_stdio.py` | The MCP protocol over stdio |
+| `server/scanner.py`, `server/scan_worker.py` | Runs a scan and the review; pattern checks in killable child processes |
+| `server/atr_catalog.py`, `server/atr_rules.json`, `server/atr_rules.LICENSE` | Rule matcher, the converted rules and their licence |
+| `server/python_analyzer.py` | Python data-flow analysis |
+| `server/trivy_tool.py` | Installs, verifies and runs Trivy |
+| `server/intake.py` | Path safety, discovery, clone, unpack, read |
+| `server/report.py` | Score, verdict and report files |
+| `skills/security-scan/SKILL.md` | The instructions, the same file for every client |
+| `.claude-plugin/`, `.mcp.json` | Claude Code plugin and marketplace, pinned to a release tag |
+| `.codex-plugin/` | Codex plugin |
+| `setup.sh` | Installer |
 
 ### Attribution
 
-tomofound's scanning pipeline integrates the following independent projects. Each runs under its own license listed above — we use them as documented, attribute them in scan reports, and do not redistribute their data.
+- **Agent Threat Rules** © [ATR Contributors](https://github.com/Agent-Threat-Rule/agent-threat-rules), MIT. Redistributed in converted form with its licence. Each finding names and links the rule that produced it.
+- **Trivy** © [Aqua Security](https://github.com/aquasecurity/trivy), Apache-2.0. Downloaded from upstream, not redistributed.
 
-- **Trivy** — vulnerability and secret scanning, © [Aqua Security](https://github.com/aquasecurity/trivy), Apache-2.0. Pinned release installed at first scan (checksum-verified); binary lives at `~/.tomofound/tools/trivy`.
-- **OSV.dev** — open-source vulnerability database, © [Google](https://github.com/google/osv.dev), Apache-2.0. Queried live as a CVE-fallback source.
-- **Model Context Protocol Python SDK** — © [Anthropic, PBC](https://github.com/modelcontextprotocol/python-sdk), MIT. Provides the stdio MCP server runtime our `trivy_server.py` is built on.
-- **PyYAML** — © Kirill Simonov and contributors, MIT. Parses the Agent Threat Rules YAML catalog into our internal regex pre-filter.
-- **Agent Threat Rules (ATR)** — open detection rule format for AI-agent security threats, © [ATR Contributors](https://github.com/Agent-Threat-Rule/agent-threat-rules), MIT. Pinned to `v3.5.11`; consumed as a regex pre-filter by the `atr_match` MCP tool. Each ATR-sourced finding cites the upstream rule ID (`ATR-YYYY-NNNNN`) and the references the rule defines (OWASP Agentic Top 10, MITRE ATLAS, CVE) — see the rule index at https://github.com/Agent-Threat-Rule/agent-threat-rules/tree/v3.5.11/rules.
+## License
 
-When tomofound integrates additional rule or threat-intel catalogs (e.g. Bumblebee), each will be added to this list with its license, upstream URL, and the version we pin. See `docs/catalog-architecture.md` (local design notes) for the license-compliance protocol we follow before integrating any new source.
+[MIT](LICENSE)
