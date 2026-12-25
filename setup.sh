@@ -172,8 +172,9 @@ main() {
         echo "✅ Claude Desktop — quit it completely and reopen"; done_any=1; }
     fi
     if command -v claude >/dev/null; then
-      # Claude Code gets the plugin, which updates through its own marketplace.
-      if { claude plugin marketplace add rotoyang/tomofound || claude plugin marketplace update tomofound; } >/dev/null 2>&1 \
+      # Claude Code gets the plugin, which updates through its own marketplace. `add` also succeeds,
+      # without looking for a new version, when the marketplace is there already.
+      if { claude plugin marketplace add rotoyang/tomofound; claude plugin marketplace update tomofound; } >/dev/null 2>&1 \
           && { claude plugin install tomofound@tomofound && claude plugin update tomofound@tomofound; } >/dev/null 2>&1; then
         echo "✅ Claude Code — start a new session, then /tomofound:security-scan"; done_any=1
       else
