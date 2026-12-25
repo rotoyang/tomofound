@@ -139,7 +139,7 @@ Another 12 such patterns were taken out of 5 rules that stay: the words "bash" a
 
 ### Privacy
 
-Scans run on your computer. The AI you use sees file contents only through `read_file`, which opens files from the current scan or an extension directory and withholds the values in credential files (`.env`, `auth.json`, `oauth_creds.json`, `credentials.json`, `.credentials.json`, `.npmrc` and similar). `~/.ssh`, `~/.aws` and similar directories are never opened. Of `~/.claude.json` and Claude Desktop's configuration only the MCP server entries are used, without their environment and header values. Trivy, on your computer, also checks these files for stored secrets; the report then gives the kind and line, not the text around it.
+Scans run on your computer. The AI you use sees file contents only through `read_file`, which opens files from the scan it is given or an extension directory and withholds the values in credential files (`.env`, `auth.json`, `oauth_creds.json`, `credentials.json`, `.credentials.json`, `.npmrc` and similar). `~/.ssh`, `~/.aws` and similar directories are never opened. Of `~/.claude.json` and Claude Desktop's configuration only the MCP server entries are used, without their environment and header values. Trivy, on your computer, also checks these files for stored secrets; the report then gives the kind and line, not the text around it.
 
 ## Troubleshooting
 
@@ -199,7 +199,7 @@ Nothing is ever sent about you, your files or your results. There is no tomofoun
 | Asset | What it is |
 |---|---|
 | `server/trivy_server.py` | Entry point: the three tools, the prompt, the command line |
-| `server/mcp_stdio.py` | The MCP protocol over stdio |
+| `server/mcp_stdio.py` | The MCP protocol over stdio: 2026-07-28, and 2025-11-25 back to 2024-11-05 |
 | `server/scanner.py`, `server/scan_worker.py` | Runs a scan and the review; pattern checks in killable child processes |
 | `server/atr_catalog.py`, `server/atr_rules.json`, `server/atr_rules.LICENSE` | Rule matcher, the converted rules and their licence |
 | `server/python_analyzer.py` | Python data-flow analysis |

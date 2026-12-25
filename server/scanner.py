@@ -129,6 +129,11 @@ class _Worker:
             self.proc = None
 
 
+def _cancelled(progress):
+    """Asks whether the client gave up on this call; see mcp_stdio."""
+    return getattr(progress, "cancelled", lambda: False)
+
+
 def run_patterns(jobs: list, progress) -> dict:
     """jobs: [(key, kind, text)] -> {key: {"findings": [...]} or {"error": ...}}"""
     todo = queue.SimpleQueue()
@@ -146,12 +151,13 @@ def run_patterns(jobs: list, progress) -> dict:
     total, done = todo.qsize(), 0
     deadline = time.monotonic() + SCAN_BUDGET
     lock = threading.Lock()
+    cancelled = _cancelled(progress)
 
     def work():
         nonlocal done
         worker = _Worker()
         try:
-            while True:
+            while not cancelled():
                 try:
                     key, kind, text, first_line = todo.get_nowait()
                 except queue.Empty:
@@ -250,6 +256,8 @@ def _run_trivy(target, files, cache: dict, progress) -> tuple[list, list, str]:
         return any(p == root or p.startswith(root + os.sep) for p in dependencies)
 
     def one(root):
+        if _cancelled(progress)():
+            raise RuntimeError("cancelled")
         return trivy_tool.run(exe, root, with_vulns(root))
 
     findings, skipped = [], []
@@ -386,6 +394,9 @@ def scan(target: str, progress=lambda message: None) -> dict:
         results = run_patterns(jobs, progress)
         progress("finishing the CVE and secret checks")
         trivy_findings, trivy_skipped, trivy_line = trivy_job.result()
+    if _cancelled(progress)():
+        intake.cleanup(t.cleanup)
+        raise RuntimeError("cancelled")
 
     skipped += trivy_skipped
     raw = [(f["file"], f) for f in trivy_findings]
@@ -557,10 +568,10 @@ def _apply_decisions(findings, shas, by_path) -> None:
 def _path_in_scan(record: dict, shown: str) -> str:
     """The scanned file a reviewer means; they see paths relative to the target."""
     full = os.path.expanduser(intake.unshow(shown))
-    for path in [full] + [os.path.normpath(os.path.join(r, full)) for r in record["roots"]]:
-        if path in record["shas"]:
-            return path
-    return shown
+    paths = [full] + [os.path.normpath(os.path.join(r, full)) for r in record["roots"]]
+    # A file the checks skipped, such as a large one, has no hash but can be read.
+    return next((p for p in paths if p in record["shas"]),
+                next((p for p in paths if os.path.isabs(p) and os.path.isfile(p)), shown))
 
 
 def write_report(record: dict) -> dict:
@@ -576,10 +587,31 @@ def load_scan(scan_id: str) -> dict:
     return record
 
 
-def review(scan_id: str, dismiss=(), confirm=(), add=(), contents_read=()) -> dict:
-    """Apply a reviewer's decisions and rewrite the report. `contents_read`:
-    content ids of the files the reviewer has read to the end."""
+def _reads_path(scan_id: str) -> str:
+    return os.path.join(REPORTS_DIR, scan_id, "reads.json")
+
+
+def read_file(scan_id: str, path: str, offset: int = 0) -> dict:
+    """A chunk of a file of this scan, noting what has been read. That is kept
+    with the scan, not in this process: one process may serve several
+    conversations, and one conversation several processes."""
     record = load_scan(scan_id)
+    result = intake.read_file(_path_in_scan(record, path), record["roots"], offset)
+    if version := result.pop("content_id", None):
+        with _store_lock:
+            reads = _load(_reads_path(scan_id))
+            # Read means every chunk, in order, of one version of the file.
+            if offset <= 0 or reads.get(version) == offset:
+                if reads.get(version) != "read":
+                    reads[version] = result.get("next_offset", "read")
+                _save(_reads_path(scan_id), reads)
+    return result
+
+
+def review(scan_id: str, dismiss=(), confirm=(), add=()) -> dict:
+    """Apply a reviewer's decisions and rewrite the report."""
+    record = load_scan(scan_id)
+    contents_read = {version for version, state in _load(_reads_path(scan_id)).items() if state == "read"}
     by_id = {f["id"]: f for f in record["findings"]}
     today = datetime.date.today().isoformat()
     remembered, added, unknown = {}, {}, []
