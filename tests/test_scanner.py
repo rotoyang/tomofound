@@ -382,7 +382,7 @@ def test_a_settings_only_npmrc_is_not_a_leak(put, fake_trivy):
 def test_another_release_of_our_rules_is_compared_not_flooded(put, fake_trivy):
     with open(scanner.atr_catalog.RULES_PATH, encoding="utf-8") as f:
         text = f.read()
-    put("p/atr_rules.json", text.replace("v4.3.1", "v4.3.2"))
+    put("p/atr_rules.json", text.replace(json.loads(text)["version"], "v0.0.1"))
     assert scanner.scan("~/p")["findings"] == []
     put("p/atr_rules.json", text.replace('"rules"', json.dumps(ATTACK) + ": 1, " + json.dumps("rules"), 1))
     assert scanner.scan("~/p")["findings"]

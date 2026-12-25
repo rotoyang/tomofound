@@ -12,6 +12,8 @@ tomofound is a security tool whose users run it with elevated trust. Its own ext
 
 **The server runs on the Python standard library alone, from Python 3.9.** That is what makes the install one step and removes ~25 unpinned transitive packages. Do not add a `pip install`; if a dependency looks unavoidable, that is a decision for the maintainer, not part of another change.
 
+`scripts/update_deps.py` does all of this for a new Trivy or ATR release: pins, README, CHANGELOG, licence check and the hit rate of new patterns. `.github/workflows/update-deps.yml` runs it weekly and opens a pull request. Use it instead of editing pins by hand. Merging stays with a person, and the 7-day wait (`MIN_AGE_DAYS`) stays: a compromised release is usually found by others within days. When README wording around a pin or a rule count changes, update the patterns in `readme_counts` (a test compares them).
+
 If you can't update the README tables in the same change (for example because the new dependency isn't decided yet), open the PR as a draft and list the missing entries in the PR description.
 
 ## License verification is mandatory before integrating any new dependency

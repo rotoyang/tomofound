@@ -126,7 +126,7 @@ Of the 844 upstream rules, 196 are not used, because they cannot help here:
 | 4 | retired upstream, or depend on a condition a file cannot meet |
 | 2 | consist of one pattern that matches ordinary documentation |
 
-Another 12 such patterns were taken out of 5 rules that stay: the words "bash" and "delete", "Claude can", and so on. They matched up to 378 of 605 harmless files. The price is known: of upstream's 39 attack samples for these 7 rules, 30 are still caught. Each pattern is listed with its measurement in `scripts/build_atr_rules.py`.
+Another 12 such patterns were taken out of 5 rules that stay: the words "bash" and "delete", "Claude can", and so on. They matched up to 378 of 605 harmless files. The price, measured in December 2026: of upstream's 39 attack samples for these 7 rules, 30 are still caught. Each pattern is listed with its measurement in `scripts/build_atr_rules.py`.
 
 ### Limits
 
@@ -155,7 +155,7 @@ Scans run on your computer. The AI you use sees file contents only through `read
 `python -m pytest tests/` needs only `pytest`. `CLAUDE.md` holds the rules for dependencies and releases.
 
 - **Report a false positive** with the rule ID. A pattern that matches harmless files goes into `NOISY_PATTERNS` in `scripts/build_atr_rules.py`, with the measurement.
-- **Update the rules**: change `ATR_PIN` there, run the script and review the diff (one rule per line).
+- **Trivy and the rules update by pull request.** Every Wednesday a workflow looks for new releases. It takes one that has not changed for 7 days, checks the licence, rebuilds the rules, counts every new pattern on about 700 harmless files, runs the tests, tries the new Trivy, and opens a pull request with the results. Look at the patterns marked ⚠️, then merge, or close it to skip those versions. To run it at once: **Actions → Update dependencies → Run workflow**, or `python scripts/update_deps.py` on your computer. The run fails, and GitHub tells you, when a release needs a person, for example because its licence changed. In a fork, first allow it to open pull requests under *Settings → Actions → General*. GitHub pauses the schedule after 60 days without activity in the repository.
 - **Release**: `python scripts/release.py X.Y.Z`, merge, then publish a GitHub release `vX.Y.Z` on the merge commit. A workflow checks the versions and attaches `tomofound.mcpb`.
 
 ## Supply chain
@@ -167,7 +167,7 @@ tomofound runs with elevated trust, so every external component and connection i
 | Component | Version | License | Notes |
 |---|---|---|---|
 | Python 3 | ≥ 3.9, yours | [PSF-2.0](https://docs.python.org/3/license.html) | Standard library only. No packages from PyPI. |
-| Trivy | `0.76.2`, pinned as `_TRIVY_PIN` in `server/trivy_tool.py` | [Apache-2.0](https://github.com/aquasecurity/trivy/blob/v0.76.2/LICENSE) | Downloaded to `~/.tomofound/tools/` when there is none on `PATH`, and checked against the SHA-256 upstream publishes. The hash of the unpacked binary is recorded in `trivy.json` beside it and checked before every use; a copy that was altered or is off the pin is replaced. Pinned because Trivy itself shipped a malicious release with matching checksums in March 2026. Its CVE *database* updates by itself. |
+| Trivy | `0.76.2`, pinned as `_TRIVY_PIN` in `server/trivy_tool.py` | [Apache-2.0](https://github.com/aquasecurity/trivy/blob/v0.76.2/LICENSE) | Downloaded to `~/.tomofound/tools/` when there is none on `PATH`, and checked against the SHA-256 upstream publishes. The hash of the unpacked binary is recorded in `trivy.json` beside it and checked before every use; a copy that was altered or is off the pin is replaced. Pinned because Trivy itself shipped a malicious release with matching checksums in March 2026; for the same reason a new release is only taken after 7 days and a review. Its CVE *database* updates by itself. |
 | Agent Threat Rules | `v4.3.1`, pinned as `ATR_PIN` in `scripts/build_atr_rules.py` | [MIT](https://github.com/Agent-Threat-Rule/agent-threat-rules/blob/v4.3.1/LICENSE) | **Shipped with tomofound**: 648 of its 844 rules, converted to `server/atr_rules.json`. The licence was read at that tag (SPDX `MIT`, sha256 `aaf963e7…c92598`) and covers `rules/`, which holds no licence file of its own. The text is kept in `server/atr_rules.LICENSE`. The build stops if either changes. |
 | `git` | any, yours | [GPL-2.0](https://git-scm.com/about/free-and-open-source) | Only to clone a GitHub URL. Run as a separate program. |
 
@@ -184,6 +184,7 @@ For maintainers only, never on a user's machine: `PyYAML >=6,<7` ([MIT](https://
 | `github.com/rotoyang/tomofound/archive/<tag>.tar.gz`, redirecting to `codeload.github.com` | tomofound itself, at a release tag | `setup.sh` |
 | `github.com/rotoyang/tomofound` at the release tag | tomofound itself | By Claude Code or Codex, when you install or update the plugin |
 | `github.com/Agent-Threat-Rule/agent-threat-rules/archive/refs/tags/v4.3.1.tar.gz` | The rules | Maintainers and CI, building `atr_rules.json`. Never on a user's machine. |
+| `api.github.com/repos/…/releases` and `raw.githubusercontent.com/…/LICENSE` of Trivy and the rules; `git clone` of `github.com/anthropics/claude-plugins-official` ([Apache-2.0](https://github.com/anthropics/claude-plugins-official/blob/c9308d8f85c0dd11919e9c9620743e5246980241/LICENSE)) and `github.com/cloudflare/skills` ([Apache-2.0](https://github.com/cloudflare/skills/blob/632f781b4a1f889050af7dbf70e83375135ba1ad/LICENSE)) | New releases, their licence, and harmless files to count matches on (only read, never shipped) | Maintainers and CI, in `scripts/update_deps.py`. Never on a user's machine. |
 
 Nothing is ever sent about you, your files or your results. There is no tomofound server: scans use your computer and your own AI subscription. Trivy's usage reporting and version check (`check.trivy.dev`) are switched off. `network.hosts` in `.claude-plugin/plugin.json` repeats the hosts for Claude Code, as information; Claude Code does not enforce the list.
 
