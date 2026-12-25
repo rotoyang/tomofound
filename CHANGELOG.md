@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Dependencies
+- Trivy 0.76.2 → 0.77.0.
+
 ## [0.6.0] - 2026-12-25
 
 Compared with v0.5.0. **Verdicts will differ from earlier versions**, see *Scoring*.
