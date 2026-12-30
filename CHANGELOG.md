@@ -5,6 +5,9 @@
 ### Fixed
 - Running `setup.sh` again now updates the Claude Code plugin. It reported success and left the old version. The update command in the README was missing a step for the same reason.
 
+### Dependencies
+- Agent Threat Rules v4.3.1 → v4.4.0.
+
 ## [0.6.1] - 2026-12-25
 
 ### Protocol
