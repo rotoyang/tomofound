@@ -113,15 +113,15 @@ Same 750 real files (5.8 MB of vendor skills and plugins), same upstream rules r
 | Scanning again | – | 0.4 s |
 | Matches on these harmless files | 946 | 128, shown as 87 because identical files are merged |
 
-In practice v0.5 stopped after 30 seconds, so on a tree this size it never saw most files. About 50× comes from the matcher and 4× from using all cores. Each of the 2,408 patterns now comes with the literal text a match must contain, and only patterns whose text is present are run. Results are the same as running all of them; the build and the tests compare the two.
+In practice v0.5 stopped after 30 seconds, so on a tree this size it never saw most files. About 50× comes from the matcher and 4× from using all cores. Each of the 2,429 patterns now comes with the literal text a match must contain, and only patterns whose text is present are run. Results are the same as running all of them; the build and the tests compare the two.
 
 ### What is left out
 
-Of the 844 upstream rules, 196 are not used, because they cannot help here:
+Of the 850 upstream rules, 198 are not used, because they cannot help here:
 
 | Rules | Why |
 |---|---|
-| 182 | look at things that exist only while an agent runs |
+| 184 | look at things that exist only while an agent runs |
 | 8 | do not match upstream's own example of what they should catch |
 | 4 | retired upstream, or depend on a condition a file cannot meet |
 | 2 | consist of one pattern that matches ordinary documentation |
@@ -168,7 +168,7 @@ tomofound runs with elevated trust, so every external component and connection i
 |---|---|---|---|
 | Python 3 | ≥ 3.9, yours | [PSF-2.0](https://docs.python.org/3/license.html) | Standard library only. No packages from PyPI. |
 | Trivy | `0.77.0`, pinned as `_TRIVY_PIN` in `server/trivy_tool.py` | [Apache-2.0](https://github.com/aquasecurity/trivy/blob/v0.77.0/LICENSE) | Downloaded to `~/.tomofound/tools/` when there is none on `PATH`, and checked against the SHA-256 upstream publishes. The hash of the unpacked binary is recorded in `trivy.json` beside it and checked before every use; a copy that was altered or is off the pin is replaced. Pinned because Trivy itself shipped a malicious release with matching checksums in March 2026; for the same reason a new release is only taken after 7 days and a review. Its CVE *database* updates by itself. |
-| Agent Threat Rules | `v4.3.1`, pinned as `ATR_PIN` in `scripts/build_atr_rules.py` | [MIT](https://github.com/Agent-Threat-Rule/agent-threat-rules/blob/v4.3.1/LICENSE) | **Shipped with tomofound**: 648 of its 844 rules, converted to `server/atr_rules.json`. The licence was read at that tag (SPDX `MIT`, sha256 `aaf963e7…c92598`) and covers `rules/`, which holds no licence file of its own. The text is kept in `server/atr_rules.LICENSE`. The build stops if either changes. |
+| Agent Threat Rules | `v4.4.0`, pinned as `ATR_PIN` in `scripts/build_atr_rules.py` | [MIT](https://github.com/Agent-Threat-Rule/agent-threat-rules/blob/v4.4.0/LICENSE) | **Shipped with tomofound**: 652 of its 850 rules, converted to `server/atr_rules.json`. The licence was read at that tag (SPDX `MIT`, sha256 `aaf963e7…c92598`) and covers `rules/`, which holds no licence file of its own. The text is kept in `server/atr_rules.LICENSE`. The build stops if either changes. |
 | `git` | any, yours | [GPL-2.0](https://git-scm.com/about/free-and-open-source) | Only to clone a GitHub URL. Run as a separate program. |
 
 For maintainers only, never on a user's machine: `PyYAML >=6,<7` ([MIT](https://github.com/yaml/pyyaml/blob/main/LICENSE)) reads the upstream rules during a build, and `pytest` ([MIT](https://github.com/pytest-dev/pytest/blob/main/LICENSE)) runs the tests.
@@ -183,7 +183,7 @@ For maintainers only, never on a user's machine: `PyYAML >=6,<7` ([MIT](https://
 | `https://<host>/….zip` (or `.mcpb`, `.skill`, `.dxt`, `.plugin`) | The archive | You asked to scan that URL. https only; private, loopback and cloud-metadata addresses are refused, also after a redirect. |
 | `github.com/rotoyang/tomofound/archive/<tag>.tar.gz`, redirecting to `codeload.github.com` | tomofound itself, at a release tag | `setup.sh` |
 | `github.com/rotoyang/tomofound` at the release tag | tomofound itself | By Claude Code or Codex, when you install or update the plugin |
-| `github.com/Agent-Threat-Rule/agent-threat-rules/archive/refs/tags/v4.3.1.tar.gz` | The rules | Maintainers and CI, building `atr_rules.json`. Never on a user's machine. |
+| `github.com/Agent-Threat-Rule/agent-threat-rules/archive/refs/tags/v4.4.0.tar.gz` | The rules | Maintainers and CI, building `atr_rules.json`. Never on a user's machine. |
 | `api.github.com/repos/…/releases` and `raw.githubusercontent.com/…/LICENSE` of Trivy and the rules; `git clone` of `github.com/anthropics/claude-plugins-official` ([Apache-2.0](https://github.com/anthropics/claude-plugins-official/blob/c9308d8f85c0dd11919e9c9620743e5246980241/LICENSE)) and `github.com/cloudflare/skills` ([Apache-2.0](https://github.com/cloudflare/skills/blob/632f781b4a1f889050af7dbf70e83375135ba1ad/LICENSE)) | New releases, their licence, and harmless files to count matches on (only read, never shipped) | Maintainers and CI, in `scripts/update_deps.py`. Never on a user's machine. |
 
 Nothing is ever sent about you, your files or your results. There is no tomofound server: scans use your computer and your own AI subscription. Trivy's usage reporting and version check (`check.trivy.dev`) are switched off. `network.hosts` in `.claude-plugin/plugin.json` repeats the hosts for Claude Code, as information; Claude Code does not enforce the list.

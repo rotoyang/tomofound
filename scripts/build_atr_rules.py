@@ -41,7 +41,7 @@ OUT_LICENSE = ROOT / "server" / "atr_rules.LICENSE"
 sys.path.insert(0, str(ROOT / "server"))
 from atr_catalog import GRAM, NON_ASCII, Catalog, normalise  # noqa: E402  one definition, shared
 
-ATR_PIN = "v4.3.1"
+ATR_PIN = "v4.4.0"
 REPO = "https://github.com/Agent-Threat-Rule/agent-threat-rules"
 TARBALL_URL = f"{REPO}/archive/refs/tags/{ATR_PIN}.tar.gz"
 # LICENSE text a human reviewed. A different hash stops the build: redistributing
